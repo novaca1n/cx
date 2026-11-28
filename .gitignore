@@ -1,0 +1,5 @@
+.DS_Store
+*.bak
+*.tmp.*
+.codex-vault/
+.codex-shared/

@@ -1,0 +1,1290 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+VERSION="1.2.0"
+
+VAULT="$HOME/.codex-vault"
+if [[ -n "${CX_VAULT:-}" ]]; then
+  VAULT="$CX_VAULT"
+fi
+
+SHARED="$HOME/.codex-shared"
+if [[ -n "${CX_SHARED:-}" ]]; then
+  SHARED="$CX_SHARED"
+fi
+
+LINK="$HOME/.codex"
+if [[ -n "${CX_LINK:-}" ]]; then
+  LINK="$CX_LINK"
+fi
+
+# Colors (respect NO_COLOR and non-TTY outputs)
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+  C_RESET=$'\033[0m'
+  C_BOLD=$'\033[1m'
+  C_DIM=$'\033[2m'
+  C_ACCENT=$'\033[33m'
+  C_OK=$'\033[32m'
+  C_ERR=$'\033[31m'
+  C_BAR=$'\033[36m'
+else
+  C_RESET=""
+  C_BOLD=""
+  C_DIM=""
+  C_ACCENT=""
+  C_OK=""
+  C_ERR=""
+  C_BAR=""
+fi
+
+# Box-drawing charset with ASCII fallback for non-UTF-8 locales
+LOCALE_CHECK="${LC_ALL:-${LC_CTYPE:-${LANG:-}}}"
+case "$LOCALE_CHECK" in
+  *UTF-8*|*utf-8*|*utf8*|*UTF8*)
+    B_TL="┌"
+    B_TR="┐"
+    B_BL="└"
+    B_BR="┘"
+    B_ML="├"
+    B_MR="┤"
+    B_H="─"
+    B_V="│"
+    G_FILL="█"
+    G_EMPTY="░"
+    G_PTR=">"
+    G_DOT="*"
+    ;;
+  *)
+    B_TL="+"
+    B_TR="+"
+    B_BL="+"
+    B_BR="+"
+    B_ML="+"
+    B_MR="+"
+    B_H="-"
+    B_V="|"
+    G_FILL="#"
+    G_EMPTY="-"
+    G_PTR=">"
+    G_DOT="*"
+    ;;
+esac
+
+die() {
+  printf "%serror:%s %s\n" \
+    "$C_ERR" \
+    "$C_RESET" \
+    "$1" >&2
+  exit 1
+}
+
+warn() {
+  printf "%swarning:%s %s\n" \
+    "$C_ACCENT" \
+    "$C_RESET" \
+    "$1" >&2
+}
+
+require_codex() {
+  if ! command -v codex >/dev/null 2>&1; then
+    die "'codex' binary not found in PATH"
+  fi
+}
+
+validate_name() {
+  local name="${1:-}"
+  case "$name" in
+    ""|.|..|.*|*[!a-zA-Z0-9._-]*) return 1 ;;
+  esac
+}
+
+open_in_editor() {
+  local target_file="$1"
+  local ed="${VISUAL:-${EDITOR:-vi}}"
+  if [[ -x "$ed" ]]; then
+    "$ed" "$target_file"
+    return 0
+  fi
+  local ed_cmd=()
+  read -r -a ed_cmd <<< "$ed"
+  "${ed_cmd[@]}" "$target_file"
+}
+
+repeat_char() {
+  local ch="$1"
+  local n="$2"
+  local out=""
+  local i=0
+  for ((i = 0; i < n; i++)); do
+    out+="$ch"
+  done
+  printf "%s" "$out"
+}
+
+human_bytes() {
+  local b="${1:-0}"
+  if [[ "$b" -ge 1048576 ]]; then
+    local mb=$(( b / 1048576 ))
+    local rem=$(( (b % 1048576) * 10 / 1048576 ))
+    printf "%d.%d MB" \
+      "$mb" \
+      "$rem"
+  elif [[ "$b" -ge 1024 ]]; then
+    local kb=$(( b / 1024 ))
+    local rem=$(( (b % 1024) * 10 / 1024 ))
+    printf "%d.%d KB" \
+      "$kb" \
+      "$rem"
+  else
+    printf "%d B" "$b"
+  fi
+}
+
+resolve_path() {
+  local target="$1"
+  if [[ -L "$target" ]]; then
+    local dir=""
+    dir="$(
+      cd -P "$(dirname "$target")" 2>/dev/null \
+        && pwd
+    )" || return 1
+    local base=""
+    base="$(readlink "$target")"
+    if [[ "$base" == /* ]]; then
+      target="$base"
+    else
+      target="$dir"
+      target+="/$base"
+    fi
+  fi
+  if [[ -d "$target" ]]; then
+    (cd -P "$target" 2>/dev/null && pwd)
+  else
+    printf "%s\n" "$target"
+  fi
+}
+
+# Returns active profile name or empty string if unmanaged/none
+get_active_profile() {
+  if [[ -L "$LINK" ]]; then
+    local resolved=""
+    resolved="$(resolve_path "$LINK" || true)"
+    if [[ -z "$resolved" ]]; then
+      printf ""
+      return 0
+    fi
+    local parent_dir=""
+    parent_dir="$(dirname "$resolved")"
+    local vault_real="$VAULT"
+    if [[ -d "$VAULT" ]]; then
+      vault_real="$(resolve_path "$VAULT")"
+    fi
+    case "$parent_dir" in
+      "$vault_real")
+        basename "$resolved"
+        return 0
+        ;;
+    esac
+  fi
+  printf ""
+}
+
+list_profiles() {
+  PROFILES=()
+  if [[ ! -d "$VAULT" ]]; then
+    return 0
+  fi
+  local d=""
+  while IFS= read -r d; do
+    if [[ -n "$d" ]]; then
+      PROFILES+=("$(basename "$d")")
+    fi
+  done < <(find "$VAULT" -mindepth 1 -maxdepth 1 -type d ! -name '.*' 2>/dev/null | sort)
+}
+
+# Safely link src -> dst without clobbering real files or creating nested dir/dir symlinks
+safe_link() {
+  local src="$1"
+  local dst="$2"
+  if [[ -e "$dst" && ! -L "$dst" ]]; then
+    return 1
+  fi
+  ln -sfn \
+    "$src" \
+    "$dst"
+  return 0
+}
+
+get_doc_limit() {
+  local cfg="$SHARED/config.toml"
+  local raw=""
+  if [[ -f "$cfg" ]]; then
+    raw="$(
+      grep -E '^[[:space:]]*project_doc_max_bytes[[:space:]]*=' "$cfg" 2>/dev/null \
+        | head -n 1 \
+        | sed 's/.*=//; s/#.*//; s/[[:space:]]//g' \
+        || true
+    )"
+  fi
+  if [[ "$raw" =~ ^[0-9]+$ ]]; then
+    local val=$(( 10#$raw ))
+    if [[ "$val" -gt 0 ]]; then
+      printf "%s\n" "$val"
+      return 0
+    fi
+  fi
+  printf "32768\n"
+}
+
+get_agents_bytes() {
+  local agents_file="$SHARED/AGENTS.md"
+  if [[ -f "$agents_file" ]]; then
+    wc -c < "$agents_file" | tr -d ' '
+  else
+    printf "0\n"
+  fi
+}
+
+check_doc_limit() {
+  local size=0
+  size="$(get_agents_bytes)"
+  local limit=32768
+  limit="$(get_doc_limit)"
+  if [[ "$size" -gt "$limit" ]]; then
+    local h_size=""
+    h_size="$(human_bytes "$size")"
+    local h_lim=""
+    h_lim="$(human_bytes "$limit")"
+    local msg="AGENTS.md is $h_size"
+    msg+=" (limit $h_lim"
+    msg+="). Run 'cx limit 131072' or trim MEMORY.md."
+    warn "$msg"
+  fi
+}
+
+ensure_shared_files() {
+  mkdir -p "$VAULT"
+  mkdir -p "$SHARED"
+  chmod 700 "$VAULT" 2>/dev/null || true
+  chmod 700 "$SHARED" 2>/dev/null || true
+
+  local mem_file="$SHARED/MEMORY.md"
+  if [[ ! -f "$mem_file" ]]; then
+    cat <<'EOF' > "$mem_file"
+# Shared Codex Memory
+
+## Active Context
+- Initialized. Will be updated automatically by active agents.
+
+## Decisions & Constraints
+-
+
+## Next Steps
+-
+EOF
+  fi
+
+  local proto_file="$SHARED/PROTOCOL.md"
+  if [[ ! -f "$proto_file" ]]; then
+    cat <<EOF > "$proto_file"
+# Shared Memory & Account Handoff Protocol
+
+1. **Injected Context:** The latest snapshot of \`MEMORY.md\` is embedded at the bottom of this file (\`AGENTS.md\`). Rely on it from the first turn without re-reading \`MEMORY.md\` unless checking for concurrent external edits.
+2. **Resuming Existing Threads After Account Switch:** When continuing an existing thread after switching profiles, earlier messages in the conversation may reflect stale file states modified by another account. Before editing any code, cross-check the \`LIVE_SHARED_MEMORY\` section below, run \`git status --short\`, and re-read target files from disk.
+3. **Updating Memory:** After completing a milestone, before ending a session, or when approaching rate limits, update \`$mem_file\` (and project-level \`PROJECT_STATE.md\`, if present) directly in place with the current objective, modified files, test status, and exact next steps. Do not create duplicate memory files.
+EOF
+  fi
+
+  local agents_file="$SHARED/AGENTS.md"
+  local tmp_agents=""
+  tmp_agents="$(mktemp "$SHARED/.AGENTS.md.XXXXXX")"
+  {
+    cat "$proto_file"
+    printf '\n\n<!-- LIVE_SHARED_MEMORY (auto-synced by cx) -->\n'
+    cat "$mem_file"
+  } > "$tmp_agents"
+  mv -f \
+    "$tmp_agents" \
+    "$agents_file"
+
+  list_profiles
+  local p=""
+  local pdir=""
+  local item=""
+  if [[ ${#PROFILES[@]} -gt 0 ]]; then
+    for p in "${PROFILES[@]}"; do
+      pdir="$VAULT"
+      pdir+="/$p"
+      if ! safe_link \
+        "$agents_file" \
+        "$pdir/AGENTS.md"; then
+        warn "profile '$p' has a local AGENTS.md file; keeping it untouched"
+      fi
+      if [[ -f "$SHARED/config.toml" ]]; then
+        safe_link \
+          "$SHARED/config.toml" \
+          "$pdir/config.toml" || true
+      fi
+      for item in skills prompts rules; do
+        if [[ -d "$SHARED/$item" ]]; then
+          safe_link \
+            "$SHARED/$item" \
+            "$pdir/$item" || true
+        fi
+      done
+    done
+  fi
+}
+
+restart_acp_daemons() {
+  if command -v pkill >/dev/null 2>&1; then
+    pkill -x codex-acp 2>/dev/null || true
+  fi
+}
+
+cmd_init() {
+  local default_name="${1:-default}"
+  validate_name "$default_name" || die "invalid profile name (allowed: a-z, A-Z, 0-9, ., _, -; cannot start with '.')"
+
+  if [[ -L "$LINK" ]]; then
+    local current=""
+    current="$(get_active_profile)"
+    if [[ -n "$current" ]]; then
+      ensure_shared_files
+      printf "Already initialized (active profile: %s)\n" "$current"
+      cmd_status
+      return 0
+    fi
+    local ext_target=""
+    ext_target="$(resolve_path "$LINK" || readlink "$LINK")"
+    die "$LINK is an external symlink -> $ext_target. Remove or copy it manually before running 'cx init'."
+  fi
+
+  mkdir -p "$VAULT"
+  mkdir -p "$SHARED"
+  chmod 700 "$VAULT" 2>/dev/null || true
+  chmod 700 "$SHARED" 2>/dev/null || true
+
+  local target_dir="$VAULT"
+  target_dir+="/$default_name"
+
+  if [[ -d "$LINK" && ! -L "$LINK" ]]; then
+    if [[ -e "$target_dir" ]]; then
+      die "target profile directory already exists while active path is a regular directory"
+    fi
+    mv -- \
+      "$LINK" \
+      "$target_dir"
+    printf "Migrated existing %s -> %s\n" \
+      "$LINK" \
+      "$target_dir"
+  else
+    mkdir -p "$target_dir"
+  fi
+
+  # Preserve existing personal AGENTS.md before symlinking shared AGENTS.md
+  local existing_agents="$target_dir/AGENTS.md"
+  if [[ -f "$existing_agents" && ! -L "$existing_agents" ]]; then
+    local backup_agents="$SHARED/AGENTS.orig.md"
+    if [[ -e "$backup_agents" ]]; then
+      backup_agents="$SHARED/AGENTS.orig."
+      backup_agents+="$(date +%Y%m%d%H%M%S).md"
+    fi
+    mv -- \
+      "$existing_agents" \
+      "$backup_agents"
+    printf "Preserved existing AGENTS.md -> %s\n" "$backup_agents"
+    if [[ ! -f "$SHARED/MEMORY.md" ]]; then
+      {
+        printf "# Shared Codex Memory\n\n"
+        printf "## Migrated from existing AGENTS.md\n\n"
+        cat "$backup_agents"
+        printf "\n\n## Active Context\n-\n\n## Next Steps\n-\n"
+      } > "$SHARED/MEMORY.md"
+    fi
+  fi
+
+  local item=""
+  local src_item=""
+  local dst_item=""
+  for item in config.toml skills prompts rules; do
+    src_item="$target_dir"
+    src_item+="/$item"
+    dst_item="$SHARED"
+    dst_item+="/$item"
+    if [[ -e "$src_item" && ! -L "$src_item" && ! -e "$dst_item" ]]; then
+      mv -- \
+        "$src_item" \
+        "$dst_item"
+    fi
+  done
+
+  ensure_shared_files
+
+  if [[ ! -e "$LINK" || -L "$LINK" ]]; then
+    ln -sfn \
+      "$target_dir" \
+      "$LINK"
+  fi
+
+  printf "Initialized vault at %s\n" "$VAULT"
+  cmd_status
+}
+
+cmd_login() {
+  require_codex
+  local profile=""
+  local method="--device-auth"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --browser) method=""; shift ;;
+      --device-auth) method="--device-auth"; shift ;;
+      -*) die "unknown option: $1" ;;
+      *)
+        if [[ -n "$profile" ]]; then
+          die "unexpected extra argument: $1"
+        fi
+        profile="$1"
+        shift
+        ;;
+    esac
+  done
+
+  validate_name "$profile" || die "usage: cx login <profile> [--device-auth|--browser]"
+  local pdir="$VAULT"
+  pdir+="/$profile"
+  local created_dir=0
+  if [[ ! -d "$pdir" ]]; then
+    mkdir -p "$pdir"
+    chmod 700 "$pdir" 2>/dev/null || true
+    created_dir=1
+  fi
+  ensure_shared_files
+
+  printf "Authenticating profile '%s'...\n" "$profile"
+  local rc=0
+  if [[ -n "$method" ]]; then
+    env \
+      "CODEX_HOME=$pdir" \
+      codex login "$method" || rc=$?
+  else
+    env \
+      "CODEX_HOME=$pdir" \
+      codex login || rc=$?
+  fi
+
+  if [[ "$rc" -ne 0 && "$created_dir" -eq 1 && ! -f "$pdir/auth.json" ]]; then
+    rm -rf -- "$pdir"
+    die "login cancelled or failed; removed empty profile '$profile'"
+  fi
+  return "$rc"
+}
+
+cmd_use() {
+  local profile="${1:-}"
+  validate_name "$profile" || die "usage: cx use <profile>"
+  local pdir="$VAULT"
+  pdir+="/$profile"
+  if [[ ! -d "$pdir" ]]; then
+    die "profile does not exist (run 'cx login <profile>' first)"
+  fi
+  if [[ -d "$LINK" && ! -L "$LINK" ]]; then
+    die "active path is a regular directory; run 'cx init' first to migrate it"
+  fi
+
+  ensure_shared_files
+  ln -sfn \
+    "$pdir" \
+    "$LINK"
+  restart_acp_daemons
+
+  printf "Switched active profile to %s%s%s (shared memory synced)\n" \
+    "$C_BOLD" \
+    "$profile" \
+    "$C_RESET"
+  check_doc_limit
+}
+
+cmd_run() {
+  require_codex
+  local profile="${1:-}"
+  validate_name "$profile" || die "usage: cx run <profile> [codex_args...]"
+  local pdir="$VAULT"
+  pdir+="/$profile"
+  if [[ ! -d "$pdir" ]]; then
+    die "profile does not exist"
+  fi
+  shift
+
+  ensure_shared_files
+  check_doc_limit
+  exec env \
+    "CODEX_HOME=$pdir" \
+    codex "$@"
+}
+
+cmd_sync() {
+  ensure_shared_files
+  printf "Synced %s/MEMORY.md -> %s/AGENTS.md\n" \
+    "$SHARED" \
+    "$SHARED"
+  check_doc_limit
+}
+
+cmd_mem() {
+  ensure_shared_files
+  open_in_editor "$SHARED/MEMORY.md"
+  ensure_shared_files
+  printf "Updated and synced %s/MEMORY.md\n" "$SHARED"
+  check_doc_limit
+}
+
+cmd_proto() {
+  ensure_shared_files
+  open_in_editor "$SHARED/PROTOCOL.md"
+  ensure_shared_files
+  printf "Updated and synced %s/PROTOCOL.md\n" "$SHARED"
+  check_doc_limit
+}
+
+cmd_limit() {
+  local bytes="${1:-}"
+  if [[ -z "$bytes" ]]; then
+    local cur=""
+    cur="$(get_doc_limit)"
+    local h_cur=""
+    h_cur="$(human_bytes "$cur")"
+    printf "Current project_doc_max_bytes: %s (%s)\n" \
+      "$cur" \
+      "$h_cur"
+    return 0
+  fi
+
+  if [[ ! "$bytes" =~ ^[1-9][0-9]*$ ]]; then
+    die "usage: cx limit <bytes> (positive decimal integer, e.g. 131072)"
+  fi
+  if [[ "$bytes" -lt 4096 ]]; then
+    die "limit must be at least 4096 bytes"
+  fi
+
+  mkdir -p "$SHARED"
+  local cfg="$SHARED/config.toml"
+  if [[ ! -f "$cfg" ]]; then
+    list_profiles
+    local p=""
+    local pcfg=""
+    if [[ ${#PROFILES[@]} -gt 0 ]]; then
+      for p in "${PROFILES[@]}"; do
+        pcfg="$VAULT"
+        pcfg+="/$p/config.toml"
+        if [[ -f "$pcfg" && ! -L "$pcfg" ]]; then
+          mv -- \
+            "$pcfg" \
+            "$cfg"
+          break
+        fi
+      done
+    fi
+  fi
+
+  touch "$cfg"
+  local tmp_cfg=""
+  tmp_cfg="$(mktemp "$SHARED/.config.toml.XXXXXX")"
+  {
+    printf "project_doc_max_bytes = %s\n" "$bytes"
+    grep -Ev '^[[:space:]]*project_doc_max_bytes[[:space:]]*=' "$cfg" || true
+  } > "$tmp_cfg"
+  mv -f \
+    "$tmp_cfg" \
+    "$cfg"
+
+  ensure_shared_files
+  local h_new=""
+  h_new="$(human_bytes "$bytes")"
+  printf "Set project_doc_max_bytes = %s (%s) across all profiles\n" \
+    "$bytes" \
+    "$h_new"
+}
+
+cmd_last() {
+  local profile="${1:-}"
+  if [[ -z "$profile" ]]; then
+    profile="$(get_active_profile)"
+  fi
+  if [[ -z "$profile" ]]; then
+    die "no active profile; specify one: cx last <profile>"
+  fi
+  validate_name "$profile" || die "invalid profile name"
+  local sdir="$VAULT"
+  sdir+="/$profile/sessions"
+  if [[ ! -d "$sdir" ]]; then
+    die "no sessions directory for profile"
+  fi
+
+  local latest=""
+  # Prefer GNU find -printf (handles arbitrary file counts without xargs batching)
+  if find "$sdir" -maxdepth 0 -printf '' 2>/dev/null; then
+    latest="$(
+      find "$sdir" -type f -printf '%T@\t%p\n' 2>/dev/null \
+        | sort -n \
+        | tail -n 1 \
+        | cut -f2- \
+        || true
+    )"
+  else
+    # Portable BSD/macOS fallback using stat
+    latest="$(
+      find "$sdir" -type f -exec stat -f '%m	%N' {} + 2>/dev/null \
+        | sort -n \
+        | tail -n 1 \
+        | cut -f2- \
+        || true
+    )"
+  fi
+  if [[ -z "$latest" ]]; then
+    die "no session logs found"
+  fi
+  printf "%s\n" "$latest"
+}
+
+cmd_rm() {
+  local profile="${1:-}"
+  validate_name "$profile" || die "usage: cx rm <profile>"
+  local pdir="$VAULT"
+  pdir+="/$profile"
+  if [[ ! -d "$pdir" ]]; then
+    die "profile does not exist"
+  fi
+
+  local active=""
+  active="$(get_active_profile)"
+  if [[ -n "$active" ]]; then
+    case "$profile" in
+      "$active") die "cannot remove active profile; switch to another profile first" ;;
+    esac
+  fi
+
+  printf "Permanently delete profile '%s' (credentials and all local sessions)? [y/N] " "$profile"
+  local reply=""
+  IFS= read -r reply || true
+  if [[ "$reply" =~ ^[Yy]$ ]]; then
+    rm -rf -- "$pdir"
+    printf "Removed profile '%s'\n" "$profile"
+  else
+    printf "Aborted\n"
+  fi
+}
+
+# Renders fixed 21-char bar: "[14 chars] 100%"
+render_bar() {
+  local used="$1"
+  local total="$2"
+  local width=14
+  local pct=0
+  if [[ "$total" -gt 0 ]]; then
+    pct=$(( used * 100 / total ))
+  fi
+  local filled=$(( pct * width / 100 ))
+  if [[ "$filled" -gt "$width" ]]; then
+    filled="$width"
+  fi
+  if [[ "$used" -gt 0 && "$filled" -eq 0 ]]; then
+    filled=1
+  fi
+  local empty=$(( width - filled ))
+
+  local bar_color="$C_BAR"
+  if [[ "$pct" -ge 90 ]]; then
+    bar_color="$C_ERR"
+  elif [[ "$pct" -ge 70 ]]; then
+    bar_color="$C_ACCENT"
+  fi
+
+  local f_str=""
+  f_str="$(repeat_char "$G_FILL" "$filled")"
+  local e_str=""
+  e_str="$(repeat_char "$G_EMPTY" "$empty")"
+
+  local pct_str=""
+  if [[ "$pct" -gt 999 ]]; then
+    pct_str="999+"
+  else
+    pct_str="$(printf "%3d%%" "$pct")"
+  fi
+
+  printf "[%s%s%s%s%s] %s" \
+    "$bar_color" \
+    "$f_str" \
+    "$C_DIM" \
+    "$e_str" \
+    "$C_RESET" \
+    "$pct_str"
+}
+
+# Inner width is strictly 60 visible characters on every row
+draw_header() {
+  local title_right="$1"
+  local active=""
+  active="$(get_active_profile)"
+  local active_disp="$active"
+  if [[ -z "$active_disp" ]]; then
+    active_disp="none"
+  fi
+  list_profiles
+
+  local total_p=${#PROFILES[@]}
+  local authed_p=0
+  local p=""
+  local pdir=""
+  if [[ "$total_p" -gt 0 ]]; then
+    for p in "${PROFILES[@]}"; do
+      pdir="$VAULT"
+      pdir+="/$p"
+      if [[ -f "$pdir/auth.json" ]]; then
+        authed_p=$((authed_p + 1))
+      fi
+    done
+  fi
+
+  local bytes=0
+  bytes="$(get_agents_bytes)"
+  local limit=32768
+  limit="$(get_doc_limit)"
+  local h_bytes=""
+  h_bytes="$(human_bytes "$bytes")"
+  local h_limit=""
+  h_limit="$(human_bytes "$limit")"
+
+  local mem_str="$h_bytes"
+  mem_str+=" / "
+  mem_str+="$h_limit"
+
+  local auth_str="$authed_p"
+  auth_str+="/"
+  auth_str+="$total_p"
+  auth_str+=" authed"
+
+  local bar=""
+  bar="$(render_bar "$bytes" "$limit")"
+
+  local w=60
+  local hline=""
+  hline="$(repeat_char "$B_H" "$w")"
+
+  printf "%s%s%s%s%s\n" \
+    "$C_DIM" \
+    "$B_TL" \
+    "$hline" \
+    "$B_TR" \
+    "$C_RESET"
+
+  # 2 + 16 + 1 + 39 + 2 = 60
+  printf "%s%s%s  %s%-16.16s%s %s%39.39s%s  %s%s%s\n" \
+    "$C_DIM" "$B_V" "$C_RESET" \
+    "$C_BOLD" "cx v$VERSION" "$C_RESET" \
+    "$C_DIM" "$title_right" "$C_RESET" \
+    "$C_DIM" "$B_V" "$C_RESET"
+
+  printf "%s%s%s%s%s\n" \
+    "$C_DIM" \
+    "$B_ML" \
+    "$hline" \
+    "$B_MR" \
+    "$C_RESET"
+
+  local act_color="$C_OK"
+  if [[ -z "$active" ]]; then
+    act_color="$C_DIM"
+  fi
+
+  # 2 + 7 + 1 + 19 + 1 + 6 + 1 + 21 + 2 = 60
+  printf "%s%s%s  %s%-7s%s %s%-19.19s%s %s%-6s%s %-21.21s  %s%s%s\n" \
+    "$C_DIM" "$B_V" "$C_RESET" \
+    "$C_DIM" "ACTIVE" "$C_RESET" \
+    "$act_color" "$active_disp" "$C_RESET" \
+    "$C_DIM" "VAULT" "$C_RESET" \
+    "$auth_str" \
+    "$C_DIM" "$B_V" "$C_RESET"
+
+  # 2 + 7 + 1 + 19 + 1 + 6 + 1 + 21 + 2 = 60
+  printf "%s%s%s  %s%-7s%s %-19.19s %s%-6s%s %s  %s%s%s\n" \
+    "$C_DIM" "$B_V" "$C_RESET" \
+    "$C_DIM" "MEMORY" "$C_RESET" \
+    "$mem_str" \
+    "$C_DIM" "LIMIT" "$C_RESET" \
+    "$bar" \
+    "$C_DIM" "$B_V" "$C_RESET"
+
+  printf "%s%s%s%s%s\n" \
+    "$C_DIM" \
+    "$B_BL" \
+    "$hline" \
+    "$B_BR" \
+    "$C_RESET"
+}
+
+cmd_status() {
+  local active=""
+  active="$(get_active_profile)"
+  list_profiles
+
+  draw_header "Status Overview"
+  printf "\n"
+
+  local codex_bin="missing"
+  if command -v codex >/dev/null 2>&1; then
+    codex_bin="$(command -v codex)"
+  fi
+  printf "  %s%-10s%s %s\n" "$C_DIM" "Codex" "$C_RESET" "$codex_bin"
+  printf "  %s%-10s%s %s\n" "$C_DIM" "Vault" "$C_RESET" "$VAULT"
+  printf "  %s%-10s%s %s\n" "$C_DIM" "Shared" "$C_RESET" "$SHARED"
+  printf "\n"
+
+  if [[ ${#PROFILES[@]} -eq 0 ]]; then
+    printf "  No profiles found. Run 'cx login <name>' to add one.\n"
+    return 0
+  fi
+
+  printf "  %s%-18s %-16s %s%s\n" "$C_DIM" "PROFILE" "AUTH" "SESSIONS" "$C_RESET"
+  local sep=""
+  sep="$(repeat_char "$B_H" 46)"
+  printf "  %s%s%s\n" "$C_DIM" "$sep" "$C_RESET"
+
+  local p=""
+  local pdir=""
+  local marker=""
+  local auth_color=""
+  local auth_text=""
+  local count=0
+  for p in "${PROFILES[@]}"; do
+    marker="  "
+    if [[ -n "$active" ]]; then
+      case "$p" in
+        "$active")
+          marker="$C_ACCENT"
+          marker+="$G_DOT "
+          marker+="$C_RESET"
+          ;;
+      esac
+    fi
+
+    pdir="$VAULT"
+    pdir+="/$p"
+    if [[ -f "$pdir/auth.json" ]]; then
+      auth_color="$C_OK"
+      auth_text="authenticated"
+    else
+      auth_color="$C_DIM"
+      auth_text="unauthenticated"
+    fi
+
+    count=0
+    if [[ -d "$pdir/sessions" ]]; then
+      count="$(find "$pdir/sessions" -type f 2>/dev/null | wc -l | tr -d ' ')"
+    fi
+
+    printf "%s%-18.18s %s%-16s%s %s\n" \
+      "$marker" \
+      "$p" \
+      "$auth_color" \
+      "$auth_text" \
+      "$C_RESET" \
+      "$count"
+  done
+}
+
+# Interactive TUI selector (fits 24x80 terminals)
+tui_select() {
+  local header_right="$1"
+  local count=${#MENU_LABELS[@]}
+  local selected=0
+
+  local esc_timeout="1"
+  if [[ "${BASH_VERSINFO[0]:-3}" -ge 4 ]]; then
+    esc_timeout="0.2"
+  fi
+
+  local footer_line=""
+  footer_line="$(repeat_char "$B_H" 60)"
+
+  printf "\033[?25l"
+
+  while true; do
+    printf "\033[2J\033[H"
+    draw_header "$header_right"
+
+    local i=0
+    local key_lbl=""
+    local lbl=""
+    local desc=""
+    local grp=""
+    for ((i = 0; i < count; i++)); do
+      grp="${MENU_GROUPS[i]:-}"
+      if [[ -n "$grp" ]]; then
+        if [[ $i -gt 0 ]]; then
+          printf "\n"
+        fi
+        printf "  %s%s%s\n" \
+          "$C_DIM" \
+          "$grp" \
+          "$C_RESET"
+      fi
+
+      if [[ $i -lt 9 ]]; then
+        key_lbl="$((i + 1))"
+      elif [[ $i -eq 9 ]]; then
+        key_lbl="0"
+      else
+        key_lbl=" "
+      fi
+
+      lbl="${MENU_LABELS[i]}"
+      desc="${MENU_DESCS[i]:-}"
+
+      if [[ $i -eq $selected ]]; then
+        printf "  %s%s%s %s%s. %-27.27s%s %s%s%s\n" \
+          "$C_ACCENT" "$G_PTR" "$C_RESET" \
+          "$C_BOLD" "$key_lbl" "$lbl" "$C_RESET" \
+          "$C_DIM" "$desc" "$C_RESET"
+      else
+        printf "    %s%s.%s %-27.27s %s%s%s\n" \
+          "$C_DIM" "$key_lbl" "$C_RESET" \
+          "$lbl" \
+          "$C_DIM" "$desc" "$C_RESET"
+      fi
+    done
+
+    printf "  %s%s%s\n" \
+      "$C_DIM" \
+      "$footer_line" \
+      "$C_RESET"
+    printf "  %s[up/down j/k] move   [enter / 1-9,0] select   [q] back%s" \
+      "$C_DIM" \
+      "$C_RESET"
+
+    local key=""
+    IFS= read -rsn1 key || true
+
+    if [[ "$key" == $'\x1b' ]]; then
+      local next=""
+      if ! IFS= read -rsn1 -t "$esc_timeout" next; then
+        TUI_CHOICE=-1
+        printf "\033[?25h"
+        return 0
+      fi
+      if [[ "$next" == "[" || "$next" == "O" ]]; then
+        local seq=""
+        local ch=""
+        local k=0
+        for ((k = 0; k < 8; k++)); do
+          IFS= read -rsn1 -t "$esc_timeout" ch || break
+          seq+="$ch"
+          case "$ch" in
+            [A-Za-z~]) break ;;
+          esac
+        done
+        case "$seq" in
+          A) selected=$(( (selected - 1 + count) % count )) ;;
+          B) selected=$(( (selected + 1) % count )) ;;
+        esac
+      fi
+    elif [[ "$key" == "k" || "$key" == "K" ]]; then
+      selected=$(( (selected - 1 + count) % count ))
+    elif [[ "$key" == "j" || "$key" == "J" ]]; then
+      selected=$(( (selected + 1) % count ))
+    elif [[ "$key" == "q" || "$key" == "Q" ]]; then
+      TUI_CHOICE=-1
+      printf "\033[?25h"
+      return 0
+    elif [[ "$key" == "" ]]; then
+      TUI_CHOICE=$selected
+      printf "\033[?25h"
+      return 0
+    elif [[ "$key" == "0" ]]; then
+      if [[ $count -ge 10 ]]; then
+        TUI_CHOICE=9
+        printf "\033[?25h"
+        return 0
+      fi
+    elif [[ "$key" == [1-9] ]]; then
+      local idx=$((key - 1))
+      if [[ $idx -lt $count ]]; then
+        TUI_CHOICE=$idx
+        printf "\033[?25h"
+        return 0
+      fi
+    fi
+  done
+}
+
+pause_prompt() {
+  printf "\n  %sPress Enter to continue...%s" \
+    "$C_DIM" \
+    "$C_RESET"
+  IFS= read -r _ || true
+}
+
+pick_profile_tui() {
+  local action_title="$1"
+  list_profiles
+  if [[ ${#PROFILES[@]} -eq 0 ]]; then
+    printf "\033[2J\033[H\n  No profiles configured yet.\n"
+    pause_prompt
+    PICKED_PROFILE=""
+    return 1
+  fi
+
+  local active=""
+  active="$(get_active_profile)"
+  MENU_LABELS=()
+  MENU_DESCS=()
+  MENU_GROUPS=()
+
+  local p=""
+  local pdir=""
+  local desc=""
+  local cnt=0
+  local idx=0
+  for p in "${PROFILES[@]}"; do
+    pdir="$VAULT"
+    pdir+="/$p"
+    if [[ -f "$pdir/auth.json" ]]; then
+      desc="authenticated"
+    else
+      desc="unauthenticated"
+    fi
+    cnt=0
+    if [[ -d "$pdir/sessions" ]]; then
+      cnt="$(find "$pdir/sessions" -type f 2>/dev/null | wc -l | tr -d ' ')"
+    fi
+    desc+="  |  "
+    desc+="$cnt sessions"
+    if [[ -n "$active" ]]; then
+      case "$p" in
+        "$active") desc+="  [active]" ;;
+      esac
+    fi
+
+    MENU_LABELS+=("$p")
+    MENU_DESCS+=("$desc")
+    if [[ $idx -eq 0 ]]; then
+      MENU_GROUPS+=("SELECT PROFILE")
+    else
+      MENU_GROUPS+=("")
+    fi
+    idx=$((idx + 1))
+  done
+
+  tui_select "$action_title"
+  if [[ $TUI_CHOICE -lt 0 ]]; then
+    PICKED_PROFILE=""
+    return 1
+  fi
+  PICKED_PROFILE="${PROFILES[TUI_CHOICE]}"
+}
+
+cmd_menu() {
+  if [[ ! -t 0 || ! -t 1 ]]; then
+    cmd_status
+    return 0
+  fi
+
+  if [[ -d "$LINK" && ! -L "$LINK" ]]; then
+    printf "Existing %s directory detected (not yet managed by cx).\n" "$LINK"
+    printf "Initialize vault and migrate it to profile 'default'? [Y/n] "
+    local init_reply=""
+    IFS= read -r init_reply || true
+    if [[ -z "$init_reply" || "$init_reply" =~ ^[Yy]$ ]]; then
+      ( cmd_init "default" ) || true
+      pause_prompt
+    else
+      printf "Run 'cx init <profile>' when ready.\n"
+      return 0
+    fi
+  fi
+
+  ensure_shared_files
+
+  trap 'printf "\033[?25h"' EXIT
+  trap 'printf "\033[?25h\n"; exit 130' INT TERM
+
+  while true; do
+    MENU_LABELS=(
+      "Switch active profile"
+      "Run isolated CLI session"
+      "Add or authenticate profile"
+      "Remove profile"
+      "Sync shared memory"
+      "Edit shared memory"
+      "Edit handoff protocol"
+      "Set memory doc limit"
+      "Show detailed status"
+      "Quit"
+    )
+    MENU_DESCS=(
+      "CLI & ACP editors"
+      "Parallel mode"
+      "Device code / browser"
+      "Delete credentials & logs"
+      "MEMORY.md -> AGENTS.md"
+      "Open MEMORY.md"
+      "Open PROTOCOL.md"
+      "Configure config.toml"
+      "Profiles, paths, binary"
+      "Exit cx"
+    )
+    MENU_GROUPS=(
+      "PROFILES"
+      ""
+      ""
+      ""
+      "MEMORY & CONFIG"
+      ""
+      ""
+      ""
+      "SYSTEM"
+      ""
+    )
+
+    tui_select "Codex Multi-Account Manager"
+
+    printf "\033[2J\033[H"
+
+    case "$TUI_CHOICE" in
+      0)
+        if pick_profile_tui "Switch Active Profile"; then
+          printf "\033[2J\033[H"
+          ( cmd_use "$PICKED_PROFILE" ) || true
+          pause_prompt
+        fi
+        ;;
+      1)
+        if pick_profile_tui "Launch Isolated CLI Session"; then
+          printf "\033[2J\033[H"
+          trap ':' INT
+          ( cmd_run "$PICKED_PROFILE" ) || true
+          trap 'printf "\033[?25h\n"; exit 130' INT TERM
+          pause_prompt
+        fi
+        ;;
+      2)
+        draw_header "Add / Authenticate Profile"
+        printf "\n  Profile name (e.g. work, personal, backup): "
+        local new_name=""
+        IFS= read -r new_name || true
+        if [[ -z "$new_name" ]]; then
+          continue
+        fi
+        if ! validate_name "$new_name"; then
+          printf "\n  %sInvalid name.%s Allowed: a-z, A-Z, 0-9, ., _, - (no leading dot)\n" \
+            "$C_ERR" \
+            "$C_RESET"
+          pause_prompt
+          continue
+        fi
+        printf "  Auth method: [1] Device code (default)  [2] Browser: "
+        local auth_choice=""
+        IFS= read -r auth_choice || true
+        printf "\n"
+        trap ':' INT
+        if [[ "$auth_choice" == "2" ]]; then
+          ( cmd_login "$new_name" --browser ) || true
+        else
+          ( cmd_login "$new_name" --device-auth ) || true
+        fi
+        trap 'printf "\033[?25h\n"; exit 130' INT TERM
+        pause_prompt
+        ;;
+      3)
+        if pick_profile_tui "Remove Profile"; then
+          printf "\033[2J\033[H\n"
+          ( cmd_rm "$PICKED_PROFILE" ) || true
+          pause_prompt
+        fi
+        ;;
+      4)
+        ( cmd_sync ) || true
+        pause_prompt
+        ;;
+      5)
+        trap ':' INT
+        ( cmd_mem ) || true
+        trap 'printf "\033[?25h\n"; exit 130' INT TERM
+        pause_prompt
+        ;;
+      6)
+        trap ':' INT
+        ( cmd_proto ) || true
+        trap 'printf "\033[?25h\n"; exit 130' INT TERM
+        pause_prompt
+        ;;
+      7)
+        draw_header "Memory Doc Limit"
+        printf "\n  "
+        ( cmd_limit ) || true
+        printf "  New limit in bytes (e.g. 65536, 131072; empty to cancel): "
+        local new_lim=""
+        IFS= read -r new_lim || true
+        if [[ -n "$new_lim" ]]; then
+          printf "\n  "
+          ( cmd_limit "$new_lim" ) || true
+          pause_prompt
+        fi
+        ;;
+      8)
+        ( cmd_status ) || true
+        pause_prompt
+        ;;
+      9|-1)
+        printf "\n"
+        exit 0
+        ;;
+    esac
+  done
+}
+
+cmd_help() {
+  cat <<EOF
+cx v$VERSION — multi-account manager and shared memory bridge for OpenAI Codex CLI & ACP
+
+Usage:
+  cx                              Open interactive TUI menu (or status if non-TTY)
+  cx init [profile]               Initialize vault and migrate existing ~/.codex
+  cx login <profile> [options]    Authenticate a profile (--device-auth [default] | --browser)
+  cx use <profile>                Switch active ~/.codex symlink, sync memory, restart codex-acp
+  cx run <profile> [args...]      Run Codex CLI under an isolated profile without changing ~/.codex
+  cx sync                         Embed MEMORY.md into shared AGENTS.md across all profiles
+  cx mem                          Edit shared MEMORY.md in VISUAL/EDITOR and auto-sync
+  cx proto                        Edit shared PROTOCOL.md in VISUAL/EDITOR and auto-sync
+  cx limit [bytes]                Show or set project_doc_max_bytes across all profiles
+  cx last [profile]               Print path to the most recent session log
+  cx status                       Show active profile, memory usage, auth state, and sessions
+  cx rm <profile>                 Remove a non-active profile from the vault
+  cx help                         Show this help message
+
+Environment:
+  CX_VAULT                        Vault directory (default: ~/.codex-vault)
+  CX_SHARED                       Shared memory directory (default: ~/.codex-shared)
+  CX_LINK                         Active Codex home symlink (default: ~/.codex)
+  NO_COLOR                        Disable ANSI color output
+EOF
+}
+
+case "${1:-}" in
+  "")             cmd_menu ;;
+  init)           shift; [[ $# -le 1 ]] || die "usage: cx init [profile]"; cmd_init "${1:-default}" ;;
+  login|add)      shift; cmd_login "$@" ;;
+  use|switch)     shift; [[ $# -eq 1 ]] || die "usage: cx use <profile>"; cmd_use "$1" ;;
+  run)            shift; cmd_run "$@" ;;
+  sync)           shift; [[ $# -eq 0 ]] || die "usage: cx sync"; cmd_sync ;;
+  mem|memory)     shift; [[ $# -eq 0 ]] || die "usage: cx mem"; cmd_mem ;;
+  proto|protocol) shift; [[ $# -eq 0 ]] || die "usage: cx proto"; cmd_proto ;;
+  limit)          shift; [[ $# -le 1 ]] || die "usage: cx limit [bytes]"; cmd_limit "${1:-}" ;;
+  last)           shift; [[ $# -le 1 ]] || die "usage: cx last [profile]"; cmd_last "${1:-}" ;;
+  status|ls)      shift; [[ $# -eq 0 ]] || die "usage: cx status"; cmd_status ;;
+  rm|remove)      shift; [[ $# -eq 1 ]] || die "usage: cx rm <profile>"; cmd_rm "$1" ;;
+  -v|--version)   printf "cx %s\n" "$VERSION" ;;
+  -h|--help|help) cmd_help ;;
+  *)              die "unknown command '$1' (run 'cx help')" ;;
+esac
