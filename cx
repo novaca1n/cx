@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="1.2.0"
+VERSION="1.2.1"
 
 VAULT="$HOME/.codex-vault"
 if [[ -n "${CX_VAULT:-}" ]]; then
@@ -107,6 +107,9 @@ open_in_editor() {
   fi
   local ed_cmd=()
   read -r -a ed_cmd <<< "$ed"
+  if [[ ${#ed_cmd[@]} -eq 0 ]]; then
+    ed_cmd=("vi")
+  fi
   "${ed_cmd[@]}" "$target_file"
 }
 
@@ -226,12 +229,17 @@ get_doc_limit() {
         || true
     )"
   fi
-  if [[ "$raw" =~ ^[0-9]+$ ]]; then
-    local val=$(( 10#$raw ))
-    if [[ "$val" -gt 0 ]]; then
-      printf "%s\n" "$val"
-      return 0
-    fi
+  local clean="${raw//_/}"
+  local val=0
+  if [[ "$raw" =~ ^[0-9][0-9_]*$ && "$clean" =~ ^[0-9]+$ ]]; then
+    val=$(( 10#$clean ))
+  elif [[ "$raw" =~ ^0[xX][0-9a-fA-F][0-9a-fA-F_]*$ ]]; then
+    local hex="${clean#0[xX]}"
+    val=$(( 16#$hex ))
+  fi
+  if [[ "$val" -gt 0 ]]; then
+    printf "%s\n" "$val"
+    return 0
   fi
   printf "32768\n"
 }
@@ -269,6 +277,9 @@ ensure_shared_files() {
   chmod 700 "$SHARED" 2>/dev/null || true
 
   local mem_file="$SHARED/MEMORY.md"
+  if [[ -d "$mem_file" ]]; then
+    die "$mem_file is a directory; expected a regular file"
+  fi
   if [[ ! -f "$mem_file" ]]; then
     cat <<'EOF' > "$mem_file"
 # Shared Codex Memory
@@ -285,6 +296,9 @@ EOF
   fi
 
   local proto_file="$SHARED/PROTOCOL.md"
+  if [[ -d "$proto_file" ]]; then
+    die "$proto_file is a directory; expected a regular file"
+  fi
   if [[ ! -f "$proto_file" ]]; then
     cat <<EOF > "$proto_file"
 # Shared Memory & Account Handoff Protocol
@@ -318,18 +332,22 @@ EOF
       if ! safe_link \
         "$agents_file" \
         "$pdir/AGENTS.md"; then
-        warn "profile '$p' has a local AGENTS.md file; keeping it untouched"
+        warn "profile '$p' has a local AGENTS.md; shared AGENTS.md not linked"
       fi
       if [[ -f "$SHARED/config.toml" ]]; then
-        safe_link \
+        if ! safe_link \
           "$SHARED/config.toml" \
-          "$pdir/config.toml" || true
+          "$pdir/config.toml"; then
+          warn "profile '$p' has a local config.toml; shared config not linked"
+        fi
       fi
       for item in skills prompts rules; do
         if [[ -d "$SHARED/$item" ]]; then
-          safe_link \
+          if ! safe_link \
             "$SHARED/$item" \
-            "$pdir/$item" || true
+            "$pdir/$item"; then
+            warn "profile '$p' has a local $item/; shared $item not linked"
+          fi
         fi
       done
     done
@@ -340,6 +358,17 @@ restart_acp_daemons() {
   if command -v pkill >/dev/null 2>&1; then
     pkill -x codex-acp 2>/dev/null || true
   fi
+}
+
+# Run a command in a subshell while preserving set -e inside it, without exiting the caller on failure
+run_guarded() {
+  set +e
+  (
+    set -euo pipefail
+    "$@"
+  )
+  set -e
+  return 0
 }
 
 cmd_init() {
@@ -431,6 +460,12 @@ cmd_init() {
   cmd_status
 }
 
+cleanup_empty_login() {
+  if [[ "${_LOGIN_CREATED:-0}" -eq 1 && -n "${_LOGIN_DIR:-}" && ! -f "$_LOGIN_DIR/auth.json" ]]; then
+    rm -rf -- "$_LOGIN_DIR"
+  fi
+}
+
 cmd_login() {
   require_codex
   local profile=""
@@ -462,23 +497,35 @@ cmd_login() {
   fi
   ensure_shared_files
 
+  _LOGIN_CREATED="$created_dir"
+  _LOGIN_DIR="$pdir"
+  trap 'cleanup_empty_login; printf "\nLogin interrupted.\n" >&2; exit 130' INT TERM
+
   printf "Authenticating profile '%s'...\n" "$profile"
   local rc=0
+  set +e
   if [[ -n "$method" ]]; then
     env \
       "CODEX_HOME=$pdir" \
-      codex login "$method" || rc=$?
+      codex login "$method"
+    rc=$?
   else
     env \
       "CODEX_HOME=$pdir" \
-      codex login || rc=$?
+      codex login
+    rc=$?
   fi
+  set -e
 
-  if [[ "$rc" -ne 0 && "$created_dir" -eq 1 && ! -f "$pdir/auth.json" ]]; then
-    rm -rf -- "$pdir"
-    die "login cancelled or failed; removed empty profile '$profile'"
+  trap - INT TERM
+  if [[ "$rc" -ne 0 ]]; then
+    cleanup_empty_login
+    _LOGIN_CREATED=0
+    _LOGIN_DIR=""
+    die "login cancelled or failed"
   fi
-  return "$rc"
+  _LOGIN_CREATED=0
+  _LOGIN_DIR=""
 }
 
 cmd_use() {
@@ -602,7 +649,7 @@ cmd_limit() {
   ensure_shared_files
   local h_new=""
   h_new="$(human_bytes "$bytes")"
-  printf "Set project_doc_max_bytes = %s (%s) across all profiles\n" \
+  printf "Set project_doc_max_bytes = %s (%s) in shared config.toml\n" \
     "$bytes" \
     "$h_new"
 }
@@ -1096,7 +1143,7 @@ cmd_menu() {
     local init_reply=""
     IFS= read -r init_reply || true
     if [[ -z "$init_reply" || "$init_reply" =~ ^[Yy]$ ]]; then
-      ( cmd_init "default" ) || true
+      run_guarded cmd_init "default"
       pause_prompt
     else
       printf "Run 'cx init <profile>' when ready.\n"
@@ -1104,7 +1151,7 @@ cmd_menu() {
     fi
   fi
 
-  ensure_shared_files
+  run_guarded ensure_shared_files
 
   trap 'printf "\033[?25h"' EXIT
   trap 'printf "\033[?25h\n"; exit 130' INT TERM
@@ -1155,7 +1202,7 @@ cmd_menu() {
       0)
         if pick_profile_tui "Switch Active Profile"; then
           printf "\033[2J\033[H"
-          ( cmd_use "$PICKED_PROFILE" ) || true
+          run_guarded cmd_use "$PICKED_PROFILE"
           pause_prompt
         fi
         ;;
@@ -1163,7 +1210,7 @@ cmd_menu() {
         if pick_profile_tui "Launch Isolated CLI Session"; then
           printf "\033[2J\033[H"
           trap ':' INT
-          ( cmd_run "$PICKED_PROFILE" ) || true
+          run_guarded cmd_run "$PICKED_PROFILE"
           trap 'printf "\033[?25h\n"; exit 130' INT TERM
           pause_prompt
         fi
@@ -1189,9 +1236,9 @@ cmd_menu() {
         printf "\n"
         trap ':' INT
         if [[ "$auth_choice" == "2" ]]; then
-          ( cmd_login "$new_name" --browser ) || true
+          run_guarded cmd_login "$new_name" --browser
         else
-          ( cmd_login "$new_name" --device-auth ) || true
+          run_guarded cmd_login "$new_name" --device-auth
         fi
         trap 'printf "\033[?25h\n"; exit 130' INT TERM
         pause_prompt
@@ -1199,41 +1246,41 @@ cmd_menu() {
       3)
         if pick_profile_tui "Remove Profile"; then
           printf "\033[2J\033[H\n"
-          ( cmd_rm "$PICKED_PROFILE" ) || true
+          run_guarded cmd_rm "$PICKED_PROFILE"
           pause_prompt
         fi
         ;;
       4)
-        ( cmd_sync ) || true
+        run_guarded cmd_sync
         pause_prompt
         ;;
       5)
         trap ':' INT
-        ( cmd_mem ) || true
+        run_guarded cmd_mem
         trap 'printf "\033[?25h\n"; exit 130' INT TERM
         pause_prompt
         ;;
       6)
         trap ':' INT
-        ( cmd_proto ) || true
+        run_guarded cmd_proto
         trap 'printf "\033[?25h\n"; exit 130' INT TERM
         pause_prompt
         ;;
       7)
         draw_header "Memory Doc Limit"
         printf "\n  "
-        ( cmd_limit ) || true
+        run_guarded cmd_limit
         printf "  New limit in bytes (e.g. 65536, 131072; empty to cancel): "
         local new_lim=""
         IFS= read -r new_lim || true
         if [[ -n "$new_lim" ]]; then
           printf "\n  "
-          ( cmd_limit "$new_lim" ) || true
+          run_guarded cmd_limit "$new_lim"
           pause_prompt
         fi
         ;;
       8)
-        ( cmd_status ) || true
+        run_guarded cmd_status
         pause_prompt
         ;;
       9|-1)
@@ -1257,7 +1304,7 @@ Usage:
   cx sync                         Embed MEMORY.md into shared AGENTS.md across all profiles
   cx mem                          Edit shared MEMORY.md in VISUAL/EDITOR and auto-sync
   cx proto                        Edit shared PROTOCOL.md in VISUAL/EDITOR and auto-sync
-  cx limit [bytes]                Show or set project_doc_max_bytes across all profiles
+  cx limit [bytes]                Show or set project_doc_max_bytes in shared config.toml
   cx last [profile]               Print path to the most recent session log
   cx status                       Show active profile, memory usage, auth state, and sessions
   cx rm <profile>                 Remove a non-active profile from the vault

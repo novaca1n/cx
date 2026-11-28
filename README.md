@@ -11,7 +11,7 @@ OpenAI Codex binds rate limits and server-side threads to a single account store
 - **Account isolation:** Each profile lives in its own `CODEX_HOME` directory under `~/.codex-vault/<profile>`, switched via the `~/.codex` symlink.
 - **Shared memory injection:** A single `~/.codex-shared/MEMORY.md` file is atomically compiled with `PROTOCOL.md` into `~/.codex-shared/AGENTS.md` and symlinked across all profiles. Every account starts with up-to-date context embedded in its system instructions.
 - **Parallel execution:** Run one account inside an ACP editor while launching another account in a terminal (`cx run <profile>`) without token collisions.
-- **Safe migration:** `cx init` preserves any existing `AGENTS.md` (backing it up to `AGENTS.orig.md` and importing it into `MEMORY.md`) and shares `config.toml`, `skills`, `prompts`, and `rules`.
+- **Safe migration:** `cx init` preserves any existing `AGENTS.md` (backing it up to `AGENTS.orig.md` and importing it into `MEMORY.md` if `MEMORY.md` does not yet exist), refuses to overwrite an external `~/.codex` symlink, and shares `config.toml`, `skills`, `prompts`, and `rules`.
 - **Interactive TUI:** Keyboard-driven menu (`up`/`down`, `j`/`k`, `1-9`, `0`, `q`) with live `AGENTS.md` byte-limit tracking, automatic ASCII fallback for non-UTF-8 locales, and `NO_COLOR` support.
 
 ## Requirements
@@ -25,7 +25,7 @@ No external TUI dependencies (`fzf`, `gum`, `dialog`) are required.
 
 ```bash
 mkdir -p ~/.local/bin
-curl -fsSL https://raw.githubusercontent.com/novaca1n/cx/main/cx -o ~/.local/bin/cx
+curl -fsSL https://raw.githubusercontent.com/novaca1n/cx/v1.2.1/cx -o ~/.local/bin/cx
 chmod +x ~/.local/bin/cx
 ```
 
