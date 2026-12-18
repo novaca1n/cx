@@ -2,9 +2,9 @@
 
 Give each Codex client its own permanent `CODEX_HOME`. Run two clients side by side, each using its existing profile and local history. No global switch is required.
 
-**This guide covers cx 2.0.0.** Check `cx --version` before following it. If you have 1.x, [try the new script](#installation) before changing any settings. The 1.x release lacks `home`, `register` and `migrate`.
+**New in 2.1.0** — run `cx doctor` to check local isolation and `cx info NAME` to inspect one profile. If you use 2.0, [upgrade just the script](#updating-cx). Existing profiles need no conversion. If you use 1.x, [preview shared links](#upgrading-from-1x) before making changes.
 
-[Quick start](#quick-start) · [Zed example](#chatgpt-desktop-and-an-existing-codex-agent-in-zed) · [Migration and rollback](#upgrading-from-1x) · [Verification](#verification)
+[Quick start](#quick-start) · [Diagnostics](#diagnostics) · [Zed example](#chatgpt-desktop-and-an-existing-codex-agent-in-zed) · [Migration and rollback](#upgrading-from-1x) · [Verification](#verification)
 
 ## Quick start
 
@@ -12,6 +12,7 @@ If you already have profiles in `~/.codex-vault`, use their existing names. For 
 
 ```bash
 cx status         # find your existing profile
+cx doctor         # check all homes without changing them
 cx migrate work   # preview old shared links without changing anything
 cx home work      # print the absolute path for this client
 ```
@@ -38,6 +39,27 @@ Keep the agent ID, type, command, arguments and other environment variables. No 
 
 See [Zed external agents](https://zed.dev/docs/ai/external-agents) and the [Zed settings schema](https://github.com/zed-industries/zed/blob/main/crates/settings_content/src/agent.rs). This example assumes Zed passes the agent’s environment to the local ACP process.
 
+## Diagnostics
+
+```bash
+cx info work
+cx doctor
+```
+
+`info` shows the physical path, whether `auth.json` exists, a count of local session files, linked context and use of the default path. The file count is not a count of server threads.
+
+`doctor` checks all configured homes. It reads filesystem metadata and link targets without opening credential or session files. It does not start Codex, write files, change permissions or contact a service.
+
+| Finding | What to check |
+| --- | --- |
+| `ERROR` | A home cannot be resolved or used, two names resolve to the same directory, state is linked, or a context link is broken. Inspect the reported path before launching the client. |
+| `WARN` | Check overlapping homes, the legacy default, shared context, inherited `CODEX_HOME` or `CODEX_SQLITE_HOME`, or ownership and Unix permissions. Some sharing may be intentional. |
+| `NOTE` | No local `auth.json` was found. The client may use a keychain. Check its account display before attempting a login. |
+
+For a shared context warning, use `cx migrate NAME` to preview recognized links. For a permissions warning, check who owns the path and who needs access before changing its mode. A private profile directory typically uses `700` and a private credentials file `600`.
+
+The command exits with status 1 on errors and 0 for warnings or notes alone. An empty vault produces a warning. A clean report covers top-level paths and the current process environment. It cannot verify client settings, remote execution, nested links, ACLs, account identity or the availability of old threads.
+
 ## Installation
 
 Use Bash 3.2+ and standard Unix utilities on Linux, macOS or Windows via WSL/WSL2. The filesystem must support Unix symlinks. In WSL use paths and clients in the same environment. Only `cx run` and `cx login` need a `codex` executable in `PATH`.
@@ -45,7 +67,7 @@ Use Bash 3.2+ and standard Unix utilities on Linux, macOS or Windows via WSL/WSL
 To try this version alongside an older installation, open the branch containing this guide on GitHub and choose **Code → Download ZIP**. Extract it and run these commands from the extracted directory or a checkout of the same version.
 
 ```bash
-bash ./cx --version   # expect cx 2.0.0
+bash ./cx --version   # expect cx 2.1.0
 bash ./cx status
 ```
 
@@ -56,6 +78,19 @@ mkdir -p "$HOME/.local/bin"
 install -m 755 cx "$HOME/.local/bin/cx"
 cx --version
 ```
+
+### Updating cx
+
+For a standalone installation, download `cx` and `cx.sha256` from the **same release** into a new directory. From that directory, verify the download before running it.
+
+```bash
+sha256sum --check cx.sha256     # Linux or WSL
+# On macOS use shasum -a 256 -c cx.sha256
+```
+
+After a successful check, run `bash ./cx --version` and `bash ./cx doctor`. Keep your previous script for rollback, then follow the installation step above. Confirm `command -v cx` points to the expected copy. If a package manager owns the executable, update that package instead. No logout or changes to client settings are needed to upgrade from 2.0.
+
+Version 2.0.0 predates the separate checksum file. Its release notes include the script hash.
 
 ## Any compatible client
 
@@ -123,6 +158,8 @@ To deliberately retain existing links, use `cx home --shared work` or `cx run --
 | --- | --- |
 | `cx`, `cx menu` | Interactive chooser on a terminal, otherwise status. No initialization on entry. |
 | `cx status` / `cx ls` | List homes, local metadata, linked context and any legacy link. |
+| `cx info NAME` | Inspect one profile without selecting it. |
+| `cx doctor` | [Check local isolation](#diagnostics) across profiles without changing files. |
 | `cx register NAME DIRECTORY` | Give an existing directory a name without moving its contents. |
 | `cx home NAME` | Print the absolute path for one client. |
 | `cx run NAME [ARGS...]` | Run the Codex CLI in the selected home. |
@@ -147,9 +184,11 @@ bash -n tests/test.sh
 bash tests/test.sh
 ```
 
-**Tested on Linux** with Bash 3.2.57 and 5.2 using a temporary HOME, synthetic profiles and stub clients. Coverage includes simultaneous writers, independent thread files, paths with spaces, argument forwarding, migration preflight, repeated apply and rollback, conflicts, custom roots and legacy switching.
+**Tested on Linux** with Bash 3.2.57 and 5.2 using a temporary HOME, synthetic profiles and stub clients. Coverage includes simultaneous writers, independent thread files, paths with spaces, argument forwarding, migration preflight, repeated apply and rollback, conflicts, custom roots, legacy switching, permissions and read-only diagnostics.
 
-**Unverified in live clients** — Zed and adapter version behavior, Desktop storage and account selection, actual login, keychains, server-side thread availability and resuming real sessions. The Zed example follows the published settings schema. Native macOS and WSL were not exercised in this test run.
+[CI](.github/workflows/ci.yml) runs the suite on Ubuntu and macOS for pull requests, pushes to `main` and version tags. It also runs ShellCheck and scans the checkout with Gitleaks. Only the release job receives write access. A stable `vX.Y.Z` tag must match the script version and the current `main` commit. Once checks pass, the job publishes the standalone script and its SHA-256 checksum.
+
+**Unverified in live clients** — Zed and adapter version behavior, Desktop storage and account selection, actual login, keychains, server-side thread availability and resuming real sessions. The Zed example follows the published settings schema. WSL has not been exercised in this test run.
 
 ## License
 
