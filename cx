@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="2.0.0"
+VERSION="2.1.0"
 
 absolute_path() {
   [[ "$1" != *$'\n'* ]] || { printf 'invalid path\n' >&2; exit 1; }
@@ -175,7 +175,7 @@ list_profiles() {
   local dir name
   for dir in "$VAULT"/* "$PATHS"/*; do
     exists "$dir" || continue
-    [[ -d "$dir" || -L "$dir" ]] || continue
+    [[ -d "$dir" || -L "$dir" || "${dir%/*}" == "$PATHS" ]] || continue
     name="${dir##*/}"
     validate_name "$name" || continue
     PROFILES+=("$name")
@@ -237,15 +237,23 @@ shared_link() {
   [[ "$parent" == "$SHARED" || "$parent" -ef "$SHARED" ]]
 }
 
+# Use the same state paths for launches and diagnostics. Both callers
+# declare STATE_PATHS locally so no profile can leak into the next check.
+state_paths() {
+  local dir="$1"
+  STATE_PATHS=("$dir/auth.json" "$dir/sessions" "$dir/archived_sessions"
+    "$dir/history.jsonl" "$dir/session_index.jsonl"
+    "$dir"/state_*.sqlite* "$dir"/logs_*.sqlite*)
+}
+
 # Do not follow existing v1 links silently, or start a client with linked
 # credentials / session stores. No file contents are needed for these checks.
 client_home() {
   local name="$1" allow="$2" dir item
+  local -a STATE_PATHS
   dir="$(profile_home "$name")" || exit 1
-  for item in auth.json sessions archived_sessions history.jsonl session_index.jsonl; do
-    [[ ! -L "$dir/$item" ]] || die "linked state: $dir/$item"
-  done
-  for item in "$dir"/state_*.sqlite* "$dir"/logs_*.sqlite*; do
+  state_paths "$dir"
+  for item in "${STATE_PATHS[@]}"; do
     [[ ! -L "$item" ]] || die "linked state: $item"
   done
   for item in "${CONTEXT[@]}"; do
@@ -687,6 +695,152 @@ profile_summary() {
   done
 }
 
+cmd_info() {
+  local name="$1" dir
+  dir="$(profile_home "$name")"
+  printf '%s  CODEX_HOME=%s\n  ' "$name" "$dir"
+  profile_summary "$dir"
+  printf '\n'
+  if [[ "$LINK" -ef "$dir" ]]; then
+    printf '  Also used by the default path %s\n' "$LINK"
+  fi
+}
+
+# doctor uses metadata only. Counters are local to cmd_doctor and shared
+# with its helpers via Bash's dynamic scope.
+finding() {
+  case "$1" in
+    ERROR) errors=$((errors + 1)) ;;
+    WARN) warnings=$((warnings + 1)) ;;
+  esac
+  printf '  %-5s %s\n' "$1" "$2"
+}
+
+check_private_path() {
+  local path="$1" label="$2" metadata mode links
+  if [[ ! -O "$path" ]]; then
+    finding WARN "$label is owned by a different user"
+  fi
+  # GNU and BSD stat use different formats for octal mode and link count.
+  if ! metadata="$(stat -c '%a %h' "$path" 2>/dev/null || stat -f '%Lp %l' "$path" 2>/dev/null)"; then
+    finding WARN "cannot check permissions on $label"
+    return
+  fi
+  read -r mode links <<< "$metadata"
+  if [[ ! "$mode" =~ ^[0-7]+$ || ! "$links" =~ ^[0-9]+$ ]]; then
+    finding WARN "cannot interpret permissions on $label"
+    return
+  fi
+  if [[ "$mode" != *00 ]]; then
+    finding WARN "$label mode $mode grants permissions to group or others"
+  fi
+  if [[ -f "$path" && "$links" -gt 1 ]]; then
+    finding ERROR "$label has multiple hard links; check for shared state"
+  fi
+}
+
+check_profile() {
+  local name="$1" dir="$2" item path
+  local -a STATE_PATHS
+  state_paths "$dir"
+  if [[ ! -r "$dir" || ! -w "$dir" || ! -x "$dir" ]]; then
+    finding ERROR "home needs read, write and search access"
+  fi
+  check_private_path "$dir" "home"
+  if [[ "$LINK" -ef "$dir" ]]; then
+    finding WARN "clients using $LINK share this home"
+  fi
+  if [[ "$SHARED" -ef "$dir" ]]; then
+    finding ERROR "home is also the shared directory"
+  fi
+  for path in "${STATE_PATHS[@]}"; do
+    item="${path##*/}"
+    if [[ -L "$path" ]]; then
+      finding ERROR "linked state: $item"
+    elif [[ -e "$path" ]]; then
+      case "$item" in
+        sessions|archived_sessions)
+          [[ -d "$path" ]] || finding ERROR "$item must be a directory" ;;
+        *)
+          if [[ ! -f "$path" ]]; then
+            finding ERROR "$item must be a regular file"
+          elif [[ "$item" == auth.json ]]; then
+            check_private_path "$path" "$item"
+          fi ;;
+      esac
+    fi
+  done
+  if ! exists "$dir/auth.json"; then
+    finding NOTE 'auth.json absent (the client may use a keychain)'
+  fi
+  for item in "${CONTEXT[@]}"; do
+    path="$dir/$item"
+    [[ -L "$path" ]] || continue
+    if [[ ! -e "$path" ]]; then
+      finding ERROR "broken context link: $item"
+    elif shared_link "$path" "$item"; then
+      finding WARN "shared $item; preview with cx migrate $name"
+    else
+      finding WARN "external link: $item; review its target manually"
+    fi
+  done
+}
+
+cmd_doctor() {
+  local name dir i errors=0 warnings=0 checked=0 previous
+  local -a homes names
+  homes=()
+  names=()
+  draw_header "Profile diagnostics (read-only)"
+  if [[ -n "${CODEX_HOME:-}" ]]; then
+    finding WARN 'CODEX_HOME is set in this process; check which clients inherit it'
+  fi
+  if [[ -n "${CODEX_SQLITE_HOME:-}" ]]; then
+    finding WARN 'CODEX_SQLITE_HOME is set; clients may share a database directory'
+  fi
+  if [[ -L "$LINK" && -z "$(get_active_profile)" ]]; then
+    finding WARN "unmanaged or broken default link: $LINK"
+  fi
+  if exists "$VAULT"; then
+    [[ -d "$VAULT" && -r "$VAULT" && -x "$VAULT" ]] || die "cannot list vault: $VAULT"
+    if [[ -L "$VAULT" ]]; then
+      finding WARN "vault is a symlink; changing it can redirect profile names"
+    else
+      check_private_path "$VAULT" "vault"
+    fi
+  fi
+  list_profiles
+  if [[ ${#PROFILES[@]} -eq 0 ]]; then
+    finding WARN 'no profiles found; check CX_VAULT or register an existing home'
+  else
+    for name in "${PROFILES[@]}"; do
+      checked=$((checked + 1))
+      if ! dir="$(profile_home "$name" 2>&1)"; then
+        finding ERROR "$name: $dir"
+        continue
+      fi
+      printf '\n%s  %s\n' "$name" "$dir"
+      previous=$((errors + warnings))
+      for ((i=0; i<${#homes[@]}; i++)); do
+        if [[ "$dir" -ef "${homes[i]}" ]]; then
+          finding ERROR "same home as ${names[i]}"
+        elif [[ "$dir/" == "${homes[i]}/"* || "${homes[i]}/" == "$dir/"* ]]; then
+          finding WARN "home overlaps with ${names[i]}"
+        fi
+      done
+      homes+=("$dir")
+      names+=("$name")
+      check_profile "$name" "$dir"
+      if [[ $((errors + warnings)) -eq "$previous" ]]; then
+        finding OK 'no local isolation issues detected'
+      fi
+    done
+  fi
+  printf '\n%d profiles checked, %d errors, %d warnings. Verify account identity in each client.\n' \
+    "$checked" "$errors" "$warnings"
+  [[ "$errors" -eq 0 ]]
+}
+
 cmd_status() {
   local name dir active
   draw_header "Persistent profiles"
@@ -891,9 +1045,9 @@ cmd_menu() {
   trap 'printf "\033[?25h\n"; exit 130' INT TERM
 
   while true; do
-    MENU_LABELS=("Show client home" "Run Codex CLI" "Preview migration" "Show detailed status" "Quit")
-    MENU_DESCS=("CODEX_HOME" "One profile" "Old shared links" "Profiles and paths" "Exit cx")
-    MENU_GROUPS=("PROFILES" "" "" "" "")
+    MENU_LABELS=("Show client home" "Run Codex CLI" "Preview migration" "Show detailed status" "Run diagnostics" "Quit")
+    MENU_DESCS=("CODEX_HOME" "One profile" "Old shared links" "Profiles and paths" "Read-only checks" "Exit cx")
+    MENU_GROUPS=("PROFILES" "" "" "" "" "")
     tui_select "Persistent profiles"
 
     printf "\033[2J\033[H"
@@ -912,7 +1066,8 @@ cmd_menu() {
         fi
         ;;
       3) run_guarded cmd_status; pause_prompt ;;
-      4|-1) printf "\n"; exit 0 ;;
+      4) run_guarded cmd_doctor; pause_prompt ;;
+      5|-1) printf "\n"; exit 0 ;;
     esac
   done
 }
@@ -923,6 +1078,8 @@ cx v$VERSION — persistent Codex homes for independent clients
 
   cx                              Interactive menu (status outside a terminal)
   cx status                       List profiles, paths and local session counts
+  cx info <name>                  Show one home and local session metadata
+  cx doctor                       Check paths, permissions and linked state (read-only)
   cx menu                         Interactive menu
   cx register <name> <directory>  Name an existing home in place
   cx home <name>                  Print an absolute CODEX_HOME for one client
@@ -954,6 +1111,8 @@ EOF
 case "${1:-}" in
   "")             cmd_menu ;;
   menu)           shift; [[ $# -eq 0 ]] || die "usage: cx menu"; cmd_menu ;;
+  info)           shift; [[ $# -eq 1 ]] || die "usage: cx info <name>"; cmd_info "$1" ;;
+  doctor)         shift; [[ $# -eq 0 ]] || die "usage: cx doctor"; cmd_doctor ;;
   register)       shift; [[ $# -eq 2 ]] || die "usage: cx register <name> <directory>"; cmd_register "$@" ;;
   migrate)        shift; cmd_migrate "$@" ;;
   home|run|exec)  cmd_client "$@" ;;

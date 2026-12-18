@@ -267,3 +267,86 @@ printf 'project_doc_max_bytes = 9000\n[custom]\nproject_doc_max_bytes = 7\n' > "
 "$cx" limit 16384 > "$root/out"
 [[ "$(<"$CX_SHARED/config.toml")" == $'project_doc_max_bytes = 16384\n[custom]\nproject_doc_max_bytes = 7' ]]
 pass 'updating a shared limit preserves unrelated TOML tables'
+
+# Isolate diagnostics from the preceding migration and legacy fixtures.
+unset CODEX_HOME
+export CX_VAULT="$HOME/diagnostic vault" CX_LINK="$HOME/diagnostic default" CX_SHARED="$HOME/old context"
+"$cx" doctor > "$root/report"
+grep -q 'no profiles found' "$root/report"
+absent "$CX_VAULT"
+absent "$CX_LINK"
+absent "$CX_SHARED"
+"$cx" init single > "$root/out"
+private="$CX_VAULT/single"
+external="$HOME/second private home"
+mkdir -m 700 "$external"
+"$cx" register two "$external" > "$root/out"
+mkdir -m 700 "$private/sessions"
+printf 'private thread marker\n' > "$private/sessions/one"
+printf 'private auth marker\n' > "$private/auth.json"
+chmod 600 "$private/auth.json"
+before="$(snapshot "$private" "$external" "$CX_VAULT")"
+"$cx" doctor > "$root/report"
+grep -q '2 profiles checked, 0 errors, 0 warnings' "$root/report"
+"$cx" info single >> "$root/report"
+grep -Fq "CODEX_HOME=$private" "$root/report"
+grep -q '1 session files' "$root/report"
+if grep -q 'private .* marker' "$root/report"; then fail 'diagnostics exposed contents'; fi
+reject "$cx" info unknown
+reject "$cx" info ../bad
+[[ "$(snapshot "$private" "$external" "$CX_VAULT")" == "$before" ]]
+pass 'read-only diagnostics, dedicated homes, optional keychain and private profile info'
+
+chmod 644 "$private/auth.json"
+chmod 755 "$external"
+ln -s "$private" "$CX_LINK"
+mkdir "$CX_SHARED"
+touch "$CX_SHARED/AGENTS.md"
+ln -s "$CX_SHARED/AGENTS.md" "$private/AGENTS.md"
+ln -s "$HOME/unmanaged/config.toml" "$external/config.toml"
+before="$(snapshot "$private" "$external" "$CX_LINK" "$CX_SHARED")"
+CODEX_HOME="$HOME/hidden-marker" CODEX_SQLITE_HOME="$HOME/another-marker" "$cx" doctor > "$root/report"
+for message in 'home mode 755' 'auth.json mode 644' 'CODEX_HOME is set' 'CODEX_SQLITE_HOME is set' \
+               'share this home' 'cx migrate single' 'external link: config.toml'; do
+  grep -Fq "$message" "$root/report" || fail "missing diagnostic $message"
+done
+if grep -q marker "$root/report"; then fail 'diagnostics exposed environment or credential data'; fi
+[[ "$(snapshot "$private" "$external" "$CX_LINK" "$CX_SHARED")" == "$before" ]]
+pass 'diagnostics warn about inherited variables, permissions, legacy and external links'
+
+ln -s "$private/sessions" "$external/sessions"
+ln -s "$private/auth.json" "$external/auth.json"
+ln -s "$root/nonexistent" "$external/state_5.sqlite"
+ln -s "$root/nonexistent" "$external/rules"
+ln -s "$root/missing" "$CX_VAULT/.cx-paths/missing"
+ln -s "$external" "$CX_VAULT/.cx-paths/alias"
+before="$(snapshot "$private" "$external" "$CX_VAULT")"
+reject "$cx" doctor
+for message in 'linked state: sessions' 'linked state: auth.json' 'linked state: state_5.sqlite' \
+               'broken context link: rules' 'missing or symlinked profile' 'same home as alias'; do
+  grep -Fq "$message" "$root/out" || fail "missing diagnostic $message"
+done
+[[ "$(snapshot "$private" "$external" "$CX_VAULT")" == "$before" ]]
+pass 'diagnostics collect linked state, duplicate homes and broken references in one run'
+
+export CX_VAULT="$HOME/hardlinks"
+"$cx" init linked > "$root/out"
+ln "$private/auth.json" "$CX_VAULT/linked/auth.json"
+reject "$cx" doctor
+grep -Fq 'auth.json has multiple hard links' "$root/out"
+[[ "$private/auth.json" -ef "$CX_VAULT/linked/auth.json" ]]
+pass 'diagnostics identify hard-linked credentials without changing them'
+
+export CX_VAULT="$HOME/portable vault" CX_LINK="$HOME/portable default"
+"$cx" init portable > "$root/out"
+# Exercise the BSD stat fallback even on Linux.
+cat > "$root/bin/stat" <<'STUB'
+#!/usr/bin/env bash
+[[ "$1" == -f && "$2" == '%Lp %l' ]] || exit 1
+printf '700 2\n'
+STUB
+chmod +x "$root/bin/stat"
+"$cx" doctor > "$root/report"
+grep -q '0 errors, 0 warnings' "$root/report"
+mv "$root/bin/stat" "$root/bsd-stat"
+pass 'BSD stat fallback accepts octal permissions and link counts'
