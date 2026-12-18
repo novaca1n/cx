@@ -1,22 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="1.2.1"
+VERSION="2.0.0"
 
-VAULT="$HOME/.codex-vault"
-if [[ -n "${CX_VAULT:-}" ]]; then
-  VAULT="$CX_VAULT"
-fi
+absolute_path() {
+  [[ "$1" != *$'\n'* ]] || { printf 'invalid path\n' >&2; exit 1; }
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s/%s\n' "$PWD" "$1" ;;
+  esac
+}
 
-SHARED="$HOME/.codex-shared"
-if [[ -n "${CX_SHARED:-}" ]]; then
-  SHARED="$CX_SHARED"
-fi
-
-LINK="$HOME/.codex"
-if [[ -n "${CX_LINK:-}" ]]; then
-  LINK="$CX_LINK"
-fi
+VAULT="$(absolute_path "${CX_VAULT:-$HOME/.codex-vault}")"
+SHARED="$(absolute_path "${CX_SHARED:-$HOME/.codex-shared}")"
+LINK="$(absolute_path "${CX_LINK:-$HOME/.codex}")"
 
 # Colors (respect NO_COLOR and non-TTY outputs)
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
@@ -24,49 +21,25 @@ if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
   C_BOLD=$'\033[1m'
   C_DIM=$'\033[2m'
   C_ACCENT=$'\033[33m'
-  C_OK=$'\033[32m'
   C_ERR=$'\033[31m'
-  C_BAR=$'\033[36m'
 else
   C_RESET=""
   C_BOLD=""
   C_DIM=""
   C_ACCENT=""
-  C_OK=""
   C_ERR=""
-  C_BAR=""
 fi
 
 # Box-drawing charset with ASCII fallback for non-UTF-8 locales
 LOCALE_CHECK="${LC_ALL:-${LC_CTYPE:-${LANG:-}}}"
 case "$LOCALE_CHECK" in
   *UTF-8*|*utf-8*|*utf8*|*UTF8*)
-    B_TL="┌"
-    B_TR="┐"
-    B_BL="└"
-    B_BR="┘"
-    B_ML="├"
-    B_MR="┤"
     B_H="─"
-    B_V="│"
-    G_FILL="█"
-    G_EMPTY="░"
     G_PTR=">"
-    G_DOT="*"
     ;;
   *)
-    B_TL="+"
-    B_TR="+"
-    B_BL="+"
-    B_BR="+"
-    B_ML="+"
-    B_MR="+"
     B_H="-"
-    B_V="|"
-    G_FILL="#"
-    G_EMPTY="-"
     G_PTR=">"
-    G_DOT="*"
     ;;
 esac
 
@@ -143,85 +116,242 @@ human_bytes() {
   fi
 }
 
-resolve_path() {
-  local target="$1"
-  if [[ -L "$target" ]]; then
-    local dir=""
-    dir="$(
-      cd -P "$(dirname "$target")" 2>/dev/null \
-        && pwd
-    )" || return 1
-    local base=""
-    base="$(readlink "$target")"
-    if [[ "$base" == /* ]]; then
-      target="$base"
-    else
-      target="$dir"
-      target+="/$base"
-    fi
-  fi
-  if [[ -d "$target" ]]; then
-    (cd -P "$target" 2>/dev/null && pwd)
-  else
-    printf "%s\n" "$target"
+# A profile is either a real directory in the vault or an explicit reference
+# to an existing directory. Never use the legacy link to choose a profile.
+PATHS="$VAULT/.cx-paths"
+CONTEXT=(AGENTS.md AGENTS.override.md MEMORY.md PROTOCOL.md config.toml skills prompts rules memories)
+
+exists() {
+  [[ -e "$1" || -L "$1" ]]
+}
+
+physical_dir() {
+  (
+    unset CDPATH
+    cd -P -- "$1" || exit 1
+    [[ "$PWD" != *$'\n'* ]] || exit 1
+    pwd -P
+  )
+}
+
+# Preserve trailing newlines in link targets so a malformed link cannot
+# accidentally compare equal to a managed path.
+link_target() {
+  local raw
+  raw="$(readlink "$1" && printf .)" || return 1
+  raw="${raw%$'\n'.}"
+  [[ "$raw" != *$'\n'* ]] || return 1
+  printf '%s\n' "$raw"
+}
+
+check_paths() {
+  [[ ! -L "$PATHS" ]] || die "refusing symlink at $PATHS"
+  if exists "$PATHS" && [[ ! -d "$PATHS" ]]; then
+    die "expected a directory at $PATHS"
   fi
 }
 
-# Returns active profile name or empty string if unmanaged/none
-get_active_profile() {
-  if [[ -L "$LINK" ]]; then
-    local resolved=""
-    resolved="$(resolve_path "$LINK" || true)"
-    if [[ -z "$resolved" ]]; then
-      printf ""
-      return 0
-    fi
-    local parent_dir=""
-    parent_dir="$(dirname "$resolved")"
-    local vault_real="$VAULT"
-    if [[ -d "$VAULT" ]]; then
-      vault_real="$(resolve_path "$VAULT")"
-    fi
-    case "$parent_dir" in
-      "$vault_real")
-        basename "$resolved"
-        return 0
-        ;;
-    esac
+profile_home() {
+  local name="$1" dir="$VAULT/$1" ref="$PATHS/$1" path
+  validate_name "$name" || die "invalid profile name: $name"
+  check_paths
+  if exists "$ref"; then
+    ! exists "$dir" || die "ambiguous profile '$name': vault directory and registration"
+    [[ -L "$ref" ]] || die "invalid registration for '$name'"
+    dir="$(link_target "$ref")" || die "invalid path for '$name'"
+    [[ "$dir" == /* ]] || die "expected absolute path for '$name'"
   fi
-  printf ""
+  [[ -d "$dir" && ! -L "$dir" ]] || die "missing or symlinked profile directory: $dir"
+  path="$(physical_dir "$dir")" || die "cannot resolve $dir"
+  if [[ -L "$ref" && "$path" != "$dir" ]]; then
+    die "registered path for '$name' now resolves elsewhere"
+  fi
+  printf '%s\n' "$path"
 }
 
 list_profiles() {
   PROFILES=()
-  if [[ ! -d "$VAULT" ]]; then
-    return 0
-  fi
-  local d=""
-  while IFS= read -r d; do
-    if [[ -n "$d" ]]; then
-      PROFILES+=("$(basename "$d")")
-    fi
-  done < <(find "$VAULT" -mindepth 1 -maxdepth 1 -type d ! -name '.*' 2>/dev/null | sort)
+  check_paths
+  local dir name
+  for dir in "$VAULT"/* "$PATHS"/*; do
+    exists "$dir" || continue
+    [[ -d "$dir" || -L "$dir" ]] || continue
+    name="${dir##*/}"
+    validate_name "$name" || continue
+    PROFILES+=("$name")
+  done
 }
 
-# Safely link src -> dst without clobbering real files or creating nested dir/dir symlinks
-safe_link() {
-  local src="$1"
-  local dst="$2"
-  if [[ -e "$dst" && ! -L "$dst" ]]; then
-    return 1
+get_active_profile() {
+  [[ -L "$LINK" && -d "$LINK" ]] || return 0
+  local target name dir parent
+  target="$(link_target "$LINK")" || return 0
+  if [[ "$target" != /* ]]; then
+    target="${LINK%/*}/$target"
   fi
-  ln -sfn \
-    "$src" \
-    "$dst"
-  return 0
+  parent="${target%/*}"
+  name="${target##*/}"
+  validate_name "$name" || return 0
+  [[ "$parent" -ef "$VAULT" || "$parent" -ef "$PATHS" ]] || return 0
+  dir="$(profile_home "$name" 2>/dev/null)" || return 0
+  if [[ "$LINK" -ef "$dir" ]]; then
+    printf '%s\n' "$name"
+  fi
+}
+
+cmd_register() {
+  local name="$1" path="$2" dir other
+  validate_name "$name" || die "invalid profile name"
+  [[ "$name" != -* ]] || die "new profile names cannot start with a hyphen"
+  [[ -n "$path" && "$path" != *$'\n'* && -d "$path" ]] || die "expected an existing directory"
+  path="$(absolute_path "$path")"
+  dir="$(physical_dir "$path")" || die "cannot resolve path"
+  [[ "$dir" != / && ! "$dir" -ef "$HOME" && ! "$dir" -ef "$SHARED" ]] || die "expected a dedicated profile directory"
+  check_paths
+  if exists "$VAULT/$name" || exists "$PATHS/$name"; then
+    [[ "$(profile_home "$name")" == "$dir" ]] || die "profile '$name' already exists"
+  else
+    (umask 077; mkdir -p "$PATHS")
+    case "$dir/" in
+      "$(physical_dir "$VAULT")/"*) die "use the existing vault profile name" ;;
+    esac
+    for other in "$PATHS"/*; do
+      [[ ! "$other" -ef "$dir" ]] || die "already registered as ${other##*/}"
+    done
+    ln -s "$dir" "$PATHS/$name"
+  fi
+  printf '%s -> %s\n' "$name" "$dir"
+}
+
+# Match the link itself, never follow the final item (even a broken one).
+# Relative links are resolved against their original profile directory.
+shared_link() {
+  local file="$1" item="$2" target parent
+  [[ -L "$file" ]] || return 1
+  target="$(link_target "$file")" || return 1
+  if [[ "$target" != /* ]]; then
+    target="${file%/*}/$target"
+  fi
+  [[ "${target##*/}" == "$item" ]] || return 1
+  parent="${target%/*}"
+  [[ "$parent" == "$SHARED" || "$parent" -ef "$SHARED" ]]
+}
+
+# Do not follow existing v1 links silently, or start a client with linked
+# credentials / session stores. No file contents are needed for these checks.
+client_home() {
+  local name="$1" allow="$2" dir item
+  dir="$(profile_home "$name")" || exit 1
+  for item in auth.json sessions archived_sessions history.jsonl session_index.jsonl; do
+    [[ ! -L "$dir/$item" ]] || die "linked state: $dir/$item"
+  done
+  for item in "$dir"/state_*.sqlite* "$dir"/logs_*.sqlite*; do
+    [[ ! -L "$item" ]] || die "linked state: $item"
+  done
+  for item in "${CONTEXT[@]}"; do
+    if [[ -L "$dir/$item" ]]; then
+      if [[ "$allow" != yes ]]; then
+        die "linked context: $dir/$item. Preview 'cx migrate $name' or explicitly use --shared"
+      fi
+      warn "using linked context: $dir/$item"
+    fi
+  done
+  if [[ "$LINK" -ef "$dir" ]]; then
+    warn "the legacy default $LINK points to this same home; clients using it share state"
+  fi
+  printf '%s\n' "$dir"
+}
+
+# Store the original symlink beside its destination. This keeps relative
+# targets valid and makes interrupted runs resumable without a manifest.
+cmd_migrate() {
+  local action=preview selection="" arg name dir item live saved src dst i
+  local -a sources destinations
+  sources=()
+  destinations=()
+  for arg in "$@"; do
+    case "$arg" in
+      --apply|--rollback|--dry-run)
+        [[ "$action" == preview ]] || die "choose one migration mode"
+        action="${arg#--}" ;;
+      --all|[!-]*)
+        [[ -z "$selection" ]] || die "select one profile or --all"
+        selection="$arg" ;;
+      *) die "unknown migration option: $arg" ;;
+    esac
+  done
+  if [[ -z "$selection" && ( "$action" == preview || "$action" == dry-run ) ]]; then
+    selection=--all
+  fi
+  [[ -n "$selection" ]] || die "specify a profile or --all"
+  if [[ "$selection" == --all ]]; then
+    list_profiles
+  else
+    PROFILES=("$selection")
+  fi
+  printf 'Migration %s (shared directory: %s)\n' "$action" "$SHARED"
+  [[ ${#PROFILES[@]} -gt 0 ]] || { printf 'No profiles.\n'; return; }
+
+  # Preflight the entire selection before moving even one link.
+  for name in "${PROFILES[@]}"; do
+    dir="$(profile_home "$name")"
+    printf '%s: %s\n' "$name" "$dir"
+    if [[ "$LINK" -ef "$dir" ]]; then
+      warn "$LINK also uses this directory; its link will remain unchanged"
+    fi
+    for item in "${CONTEXT[@]}"; do
+      live="$dir/$item"
+      saved="$dir/.cx-v1-$item"
+      if exists "$saved"; then
+        shared_link "$saved" "$item" || die "unrecognized backup, leaving untouched: $saved"
+        if [[ "$action" == rollback ]]; then
+          ! exists "$live" || die "rollback would overwrite $live; preserve it separately first"
+          src="$saved"
+          dst="$live"
+        else
+          ! shared_link "$live" "$item" || die "backup already exists: $saved"
+          printf '  kept backup %s\n' "$saved"
+          continue
+        fi
+      elif [[ "$action" == rollback ]]; then
+        continue
+      elif shared_link "$live" "$item"; then
+        src="$live"
+        dst="$saved"
+      else
+        if [[ -L "$live" ]]; then
+          printf '  skipped foreign link %s\n' "$live"
+        elif exists "$live"; then
+          printf '  kept local %s\n' "$live"
+        fi
+        continue
+      fi
+      printf '  %s -> %s\n' "$src" "$dst"
+      sources+=("$src")
+      destinations+=("$dst")
+    done
+  done
+
+  printf '%d link(s) planned.\n' "${#sources[@]}"
+  case "$action" in
+    preview|dry-run) printf 'Preview only. Use --apply after closing clients.\n'; return ;;
+  esac
+  for ((i=0; i<${#sources[@]}; i++)); do
+    src="${sources[i]}"
+    dst="${destinations[i]}"
+    if [[ ! -L "$src" ]] || exists "$dst"; then
+      die "paths changed; stopped before moving $src"
+    fi
+    mv -n "$src" "$dst" || die "move failed; inspect with cx migrate and retry or roll back"
+    [[ ! -L "$src" && -L "$dst" ]] || die "could not move $src safely"
+  done
+  printf 'Done. Shared sources, account data and sessions were left in place.\n'
 }
 
 get_doc_limit() {
   local cfg="$SHARED/config.toml"
   local raw=""
-  if [[ -f "$cfg" ]]; then
+  if [[ -f "$cfg" && ! -L "$cfg" ]]; then
     raw="$(
       grep -E '^[[:space:]]*project_doc_max_bytes[[:space:]]*=' "$cfg" 2>/dev/null \
         | head -n 1 \
@@ -271,15 +401,15 @@ check_doc_limit() {
 }
 
 ensure_shared_files() {
-  mkdir -p "$VAULT"
-  mkdir -p "$SHARED"
-  chmod 700 "$VAULT" 2>/dev/null || true
-  chmod 700 "$SHARED" 2>/dev/null || true
+  (umask 077; mkdir -p "$SHARED")
+  local item
+  for item in MEMORY.md PROTOCOL.md AGENTS.md config.toml; do
+    if exists "$SHARED/$item" && [[ -L "$SHARED/$item" || ! -f "$SHARED/$item" ]]; then
+      die "expected a regular shared file: $SHARED/$item"
+    fi
+  done
 
   local mem_file="$SHARED/MEMORY.md"
-  if [[ -d "$mem_file" ]]; then
-    die "$mem_file is a directory; expected a regular file"
-  fi
   if [[ ! -f "$mem_file" ]]; then
     cat <<'EOF' > "$mem_file"
 # Shared Codex Memory
@@ -296,9 +426,6 @@ EOF
   fi
 
   local proto_file="$SHARED/PROTOCOL.md"
-  if [[ -d "$proto_file" ]]; then
-    die "$proto_file is a directory; expected a regular file"
-  fi
   if [[ ! -f "$proto_file" ]]; then
     cat <<EOF > "$proto_file"
 # Shared Memory & Account Handoff Protocol
@@ -320,44 +447,6 @@ EOF
   mv -f \
     "$tmp_agents" \
     "$agents_file"
-
-  list_profiles
-  local p=""
-  local pdir=""
-  local item=""
-  if [[ ${#PROFILES[@]} -gt 0 ]]; then
-    for p in "${PROFILES[@]}"; do
-      pdir="$VAULT"
-      pdir+="/$p"
-      if ! safe_link \
-        "$agents_file" \
-        "$pdir/AGENTS.md"; then
-        warn "profile '$p' has a local AGENTS.md; shared AGENTS.md not linked"
-      fi
-      if [[ -f "$SHARED/config.toml" ]]; then
-        if ! safe_link \
-          "$SHARED/config.toml" \
-          "$pdir/config.toml"; then
-          warn "profile '$p' has a local config.toml; shared config not linked"
-        fi
-      fi
-      for item in skills prompts rules; do
-        if [[ -d "$SHARED/$item" ]]; then
-          if ! safe_link \
-            "$SHARED/$item" \
-            "$pdir/$item"; then
-            warn "profile '$p' has a local $item/; shared $item not linked"
-          fi
-        fi
-      done
-    done
-  fi
-}
-
-restart_acp_daemons() {
-  if command -v pkill >/dev/null 2>&1; then
-    pkill -x codex-acp 2>/dev/null || true
-  fi
 }
 
 # Run a command in a subshell while preserving set -e inside it, without exiting the caller on failure
@@ -372,203 +461,77 @@ run_guarded() {
 }
 
 cmd_init() {
-  local default_name="${1:-default}"
-  validate_name "$default_name" || die "invalid profile name (allowed: a-z, A-Z, 0-9, ., _, -; cannot start with '.')"
-
-  if [[ -L "$LINK" ]]; then
-    local current=""
-    current="$(get_active_profile)"
-    if [[ -n "$current" ]]; then
-      ensure_shared_files
-      printf "Already initialized (active profile: %s)\n" "$current"
-      cmd_status
-      return 0
-    fi
-    local ext_target=""
-    ext_target="$(resolve_path "$LINK" || readlink "$LINK")"
-    die "$LINK is an external symlink -> $ext_target. Remove or copy it manually before running 'cx init'."
+  local name="$1" dir
+  validate_name "$name" || die "invalid profile name"
+  check_paths
+  if ! exists "$VAULT/$name" && ! exists "$PATHS/$name"; then
+    [[ "$name" != -* ]] || die "new profile names cannot start with a hyphen"
+    (umask 077; mkdir -p "$VAULT"; mkdir "$VAULT/$name")
   fi
-
-  mkdir -p "$VAULT"
-  mkdir -p "$SHARED"
-  chmod 700 "$VAULT" 2>/dev/null || true
-  chmod 700 "$SHARED" 2>/dev/null || true
-
-  local target_dir="$VAULT"
-  target_dir+="/$default_name"
-
+  dir="$(profile_home "$name")"
+  printf 'Profile %s: %s\n' "$name" "$dir"
   if [[ -d "$LINK" && ! -L "$LINK" ]]; then
-    if [[ -e "$target_dir" ]]; then
-      die "target profile directory already exists while active path is a regular directory"
-    fi
-    mv -- \
-      "$LINK" \
-      "$target_dir"
-    printf "Migrated existing %s -> %s\n" \
-      "$LINK" \
-      "$target_dir"
-  else
-    mkdir -p "$target_dir"
-  fi
-
-  # Preserve existing personal AGENTS.md before symlinking shared AGENTS.md
-  local existing_agents="$target_dir/AGENTS.md"
-  if [[ -f "$existing_agents" && ! -L "$existing_agents" ]]; then
-    local backup_agents="$SHARED/AGENTS.orig.md"
-    if [[ -e "$backup_agents" ]]; then
-      backup_agents="$SHARED/AGENTS.orig."
-      backup_agents+="$(date +%Y%m%d%H%M%S).md"
-    fi
-    mv -- \
-      "$existing_agents" \
-      "$backup_agents"
-    printf "Preserved existing AGENTS.md -> %s\n" "$backup_agents"
-    if [[ ! -f "$SHARED/MEMORY.md" ]]; then
-      {
-        printf "# Shared Codex Memory\n\n"
-        printf "## Migrated from existing AGENTS.md\n\n"
-        cat "$backup_agents"
-        printf "\n\n## Active Context\n-\n\n## Next Steps\n-\n"
-      } > "$SHARED/MEMORY.md"
-    fi
-  fi
-
-  local item=""
-  local src_item=""
-  local dst_item=""
-  for item in config.toml skills prompts rules; do
-    src_item="$target_dir"
-    src_item+="/$item"
-    dst_item="$SHARED"
-    dst_item+="/$item"
-    if [[ -e "$src_item" && ! -L "$src_item" && ! -e "$dst_item" ]]; then
-      mv -- \
-        "$src_item" \
-        "$dst_item"
-    fi
-  done
-
-  ensure_shared_files
-
-  if [[ ! -e "$LINK" || -L "$LINK" ]]; then
-    ln -sfn \
-      "$target_dir" \
-      "$LINK"
-  fi
-
-  printf "Initialized vault at %s\n" "$VAULT"
-  cmd_status
-}
-
-cleanup_empty_login() {
-  if [[ "${_LOGIN_CREATED:-0}" -eq 1 && -n "${_LOGIN_DIR:-}" && ! -f "$_LOGIN_DIR/auth.json" ]]; then
-    rm -rf -- "$_LOGIN_DIR"
+    warn "existing $LINK left in place"
   fi
 }
 
 cmd_login() {
   require_codex
-  local profile=""
-  local method="--device-auth"
-
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --browser) method=""; shift ;;
-      --device-auth) method="--device-auth"; shift ;;
-      -*) die "unknown option: $1" ;;
-      *)
-        if [[ -n "$profile" ]]; then
-          die "unexpected extra argument: $1"
-        fi
-        profile="$1"
-        shift
-        ;;
+  local arg profile="" method="--device-auth" allow=no dir
+  for arg in "$@"; do
+    case "$arg" in
+      --browser) method="" ;;
+      --device-auth) method="--device-auth" ;;
+      --shared) allow=yes ;;
+      -*) die "unknown option: $arg" ;;
+      *) [[ -z "$profile" ]] || die "unexpected argument: $arg"; profile="$arg" ;;
     esac
   done
-
   validate_name "$profile" || die "usage: cx login <profile> [--device-auth|--browser]"
-  local pdir="$VAULT"
-  pdir+="/$profile"
-  local created_dir=0
-  if [[ ! -d "$pdir" ]]; then
-    mkdir -p "$pdir"
-    chmod 700 "$pdir" 2>/dev/null || true
-    created_dir=1
-  fi
-  ensure_shared_files
-
-  _LOGIN_CREATED="$created_dir"
-  _LOGIN_DIR="$pdir"
-  trap 'cleanup_empty_login; printf "\nLogin interrupted.\n" >&2; exit 130' INT TERM
-
-  printf "Authenticating profile '%s'...\n" "$profile"
-  local rc=0
-  set +e
-  if [[ -n "$method" ]]; then
-    env \
-      "CODEX_HOME=$pdir" \
-      codex login "$method"
-    rc=$?
-  else
-    env \
-      "CODEX_HOME=$pdir" \
-      codex login
-    rc=$?
-  fi
-  set -e
-
-  trap - INT TERM
-  if [[ "$rc" -ne 0 ]]; then
-    cleanup_empty_login
-    _LOGIN_CREATED=0
-    _LOGIN_DIR=""
-    die "login cancelled or failed"
-  fi
-  _LOGIN_CREATED=0
-  _LOGIN_DIR=""
+  cmd_init "$profile"
+  dir="$(client_home "$profile" "$allow")"
+  # Even a failed login may have written valuable state. Leave it intact.
+  export CODEX_HOME="$dir"
+  exec codex login ${method:+"$method"}
 }
 
 cmd_use() {
-  local profile="${1:-}"
-  validate_name "$profile" || die "usage: cx use <profile>"
-  local pdir="$VAULT"
-  pdir+="/$profile"
-  if [[ ! -d "$pdir" ]]; then
-    die "profile does not exist (run 'cx login <profile>' first)"
+  local dir active
+  dir="$(profile_home "$1")"
+  if exists "$LINK"; then
+    active="$(get_active_profile)"
+    [[ -n "$active" ]] || die "refusing to replace unmanaged $LINK"
   fi
-  if [[ -d "$LINK" && ! -L "$LINK" ]]; then
-    die "active path is a regular directory; run 'cx init' first to migrate it"
-  fi
-
-  ensure_shared_files
-  ln -sfn \
-    "$pdir" \
-    "$LINK"
-  restart_acp_daemons
-
-  printf "Switched active profile to %s%s%s (shared memory synced)\n" \
-    "$C_BOLD" \
-    "$profile" \
-    "$C_RESET"
-  check_doc_limit
+  warn "legacy switch affects all clients using $LINK, including any existing shared links"
+  if [[ -L "$PATHS/$1" ]]; then dir="$PATHS/$1"; fi
+  ln -sfn "$dir" "$LINK"
+  printf 'Legacy default: %s -> %s. Restart affected clients manually.\n' "$LINK" "$dir"
 }
 
-cmd_run() {
-  require_codex
-  local profile="${1:-}"
-  validate_name "$profile" || die "usage: cx run <profile> [codex_args...]"
-  local pdir="$VAULT"
-  pdir+="/$profile"
-  if [[ ! -d "$pdir" ]]; then
-    die "profile does not exist"
-  fi
+cmd_client() {
+  local mode="$1" allow=no dir
   shift
-
-  ensure_shared_files
-  check_doc_limit
-  exec env \
-    "CODEX_HOME=$pdir" \
-    codex "$@"
+  if [[ "${1:-}" == --shared ]]; then
+    allow=yes
+    shift
+  fi
+  [[ $# -ge 1 ]] || die "usage: cx $mode [--shared] <profile> (see cx help)"
+  dir="$(client_home "$1" "$allow")"
+  shift
+  case "$mode" in
+    home)
+      [[ $# -eq 0 ]] || die "usage: cx home [--shared] <profile>"
+      printf '%s\n' "$dir" ;;
+    run)
+      require_codex
+      export CODEX_HOME="$dir"
+      exec codex "$@" ;;
+    exec)
+      if [[ "${1:-}" == -- ]]; then shift; fi
+      [[ $# -gt 0 ]] || die "usage: cx exec [--shared] <profile> -- <command> [args...]"
+      export CODEX_HOME="$dir"
+      exec -- "$@" ;;
+  esac
 }
 
 cmd_sync() {
@@ -615,38 +578,24 @@ cmd_limit() {
     die "limit must be at least 4096 bytes"
   fi
 
-  mkdir -p "$SHARED"
+  (umask 077; mkdir -p "$SHARED")
   local cfg="$SHARED/config.toml"
-  if [[ ! -f "$cfg" ]]; then
-    list_profiles
-    local p=""
-    local pcfg=""
-    if [[ ${#PROFILES[@]} -gt 0 ]]; then
-      for p in "${PROFILES[@]}"; do
-        pcfg="$VAULT"
-        pcfg+="/$p/config.toml"
-        if [[ -f "$pcfg" && ! -L "$pcfg" ]]; then
-          mv -- \
-            "$pcfg" \
-            "$cfg"
-          break
-        fi
-      done
-    fi
+  if exists "$cfg" && [[ -L "$cfg" || ! -f "$cfg" ]]; then
+    die "expected a regular shared config: $cfg"
   fi
-
-  touch "$cfg"
   local tmp_cfg=""
   tmp_cfg="$(mktemp "$SHARED/.config.toml.XXXXXX")"
   {
     printf "project_doc_max_bytes = %s\n" "$bytes"
-    grep -Ev '^[[:space:]]*project_doc_max_bytes[[:space:]]*=' "$cfg" || true
+    if [[ -f "$cfg" ]]; then
+      # Preserve identically named entries inside TOML tables.
+      sed -e '/^[[:space:]]*\[/,$ b' -e '/^[[:space:]]*project_doc_max_bytes[[:space:]]*=/d' "$cfg"
+    fi
   } > "$tmp_cfg"
   mv -f \
     "$tmp_cfg" \
     "$cfg"
 
-  ensure_shared_files
   local h_new=""
   h_new="$(human_bytes "$bytes")"
   printf "Set project_doc_max_bytes = %s (%s) in shared config.toml\n" \
@@ -663,9 +612,10 @@ cmd_last() {
     die "no active profile; specify one: cx last <profile>"
   fi
   validate_name "$profile" || die "invalid profile name"
-  local sdir="$VAULT"
-  sdir+="/$profile/sessions"
-  if [[ ! -d "$sdir" ]]; then
+  local sdir
+  sdir="$(profile_home "$profile")"
+  sdir+="/sessions"
+  if [[ ! -d "$sdir" || -L "$sdir" ]]; then
     die "no sessions directory for profile"
   fi
 
@@ -696,249 +646,68 @@ cmd_last() {
 }
 
 cmd_rm() {
-  local profile="${1:-}"
-  validate_name "$profile" || die "usage: cx rm <profile>"
-  local pdir="$VAULT"
-  pdir+="/$profile"
-  if [[ ! -d "$pdir" ]]; then
-    die "profile does not exist"
-  fi
-
-  local active=""
-  active="$(get_active_profile)"
-  if [[ -n "$active" ]]; then
-    case "$profile" in
-      "$active") die "cannot remove active profile; switch to another profile first" ;;
-    esac
-  fi
-
-  printf "Permanently delete profile '%s' (credentials and all local sessions)? [y/N] " "$profile"
-  local reply=""
+  local name="$1" dir reply="" archive
+  dir="$(profile_home "$name")"
+  [[ ! "$LINK" -ef "$dir" ]] || die "cannot remove the legacy default profile"
+  printf "Archive profile '%s' in the vault? Stop clients first. [y/N] " "$name"
   IFS= read -r reply || true
-  if [[ "$reply" =~ ^[Yy]$ ]]; then
-    rm -rf -- "$pdir"
-    printf "Removed profile '%s'\n" "$profile"
-  else
-    printf "Aborted\n"
+  if [[ ! "$reply" =~ ^[Yy]$ ]]; then
+    printf 'Aborted\n'
+    return
   fi
+  archive="$(mktemp -d "$VAULT/.cx-archive.XXXXXX")"
+  if [[ -L "$PATHS/$name" ]]; then
+    mv "$PATHS/$name" "$archive/$name"
+  else
+    mv "$dir" "$archive/$name"
+  fi
+  printf 'Archived at %s/%s\n' "$archive" "$name"
 }
 
-# Renders fixed 21-char bar: "[14 chars] 100%"
-render_bar() {
-  local used="$1"
-  local total="$2"
-  local width=14
-  local pct=0
-  if [[ "$total" -gt 0 ]]; then
-    pct=$(( used * 100 / total ))
-  fi
-  local filled=$(( pct * width / 100 ))
-  if [[ "$filled" -gt "$width" ]]; then
-    filled="$width"
-  fi
-  if [[ "$used" -gt 0 && "$filled" -eq 0 ]]; then
-    filled=1
-  fi
-  local empty=$(( width - filled ))
-
-  local bar_color="$C_BAR"
-  if [[ "$pct" -ge 90 ]]; then
-    bar_color="$C_ERR"
-  elif [[ "$pct" -ge 70 ]]; then
-    bar_color="$C_ACCENT"
-  fi
-
-  local f_str=""
-  f_str="$(repeat_char "$G_FILL" "$filled")"
-  local e_str=""
-  e_str="$(repeat_char "$G_EMPTY" "$empty")"
-
-  local pct_str=""
-  if [[ "$pct" -gt 999 ]]; then
-    pct_str="999+"
-  else
-    pct_str="$(printf "%3d%%" "$pct")"
-  fi
-
-  printf "[%s%s%s%s%s] %s" \
-    "$bar_color" \
-    "$f_str" \
-    "$C_DIM" \
-    "$e_str" \
-    "$C_RESET" \
-    "$pct_str"
-}
-
-# Inner width is strictly 60 visible characters on every row
 draw_header() {
-  local title_right="$1"
-  local active=""
-  active="$(get_active_profile)"
-  local active_disp="$active"
-  if [[ -z "$active_disp" ]]; then
-    active_disp="none"
+  printf '%scx v%s%s   %s\n' "$C_BOLD" "$VERSION" "$C_RESET" "$1"
+  printf '%s\n' "$(repeat_char "$B_H" 60)"
+}
+
+profile_summary() {
+  local dir="$1" auth=absent count=0 item
+  if [[ -L "$dir/auth.json" ]]; then
+    auth=linked
+  elif [[ -f "$dir/auth.json" ]]; then
+    auth=present
   fi
-  list_profiles
-
-  local total_p=${#PROFILES[@]}
-  local authed_p=0
-  local p=""
-  local pdir=""
-  if [[ "$total_p" -gt 0 ]]; then
-    for p in "${PROFILES[@]}"; do
-      pdir="$VAULT"
-      pdir+="/$p"
-      if [[ -f "$pdir/auth.json" ]]; then
-        authed_p=$((authed_p + 1))
-      fi
-    done
+  if [[ -d "$dir/sessions" && ! -L "$dir/sessions" ]]; then
+    count="$(find "$dir/sessions" -type f | wc -l | tr -d ' ')"
   fi
-
-  local bytes=0
-  bytes="$(get_agents_bytes)"
-  local limit=32768
-  limit="$(get_doc_limit)"
-  local h_bytes=""
-  h_bytes="$(human_bytes "$bytes")"
-  local h_limit=""
-  h_limit="$(human_bytes "$limit")"
-
-  local mem_str="$h_bytes"
-  mem_str+=" / "
-  mem_str+="$h_limit"
-
-  local auth_str="$authed_p"
-  auth_str+="/"
-  auth_str+="$total_p"
-  auth_str+=" authed"
-
-  local bar=""
-  bar="$(render_bar "$bytes" "$limit")"
-
-  local w=60
-  local hline=""
-  hline="$(repeat_char "$B_H" "$w")"
-
-  printf "%s%s%s%s%s\n" \
-    "$C_DIM" \
-    "$B_TL" \
-    "$hline" \
-    "$B_TR" \
-    "$C_RESET"
-
-  # 2 + 16 + 1 + 39 + 2 = 60
-  printf "%s%s%s  %s%-16.16s%s %s%39.39s%s  %s%s%s\n" \
-    "$C_DIM" "$B_V" "$C_RESET" \
-    "$C_BOLD" "cx v$VERSION" "$C_RESET" \
-    "$C_DIM" "$title_right" "$C_RESET" \
-    "$C_DIM" "$B_V" "$C_RESET"
-
-  printf "%s%s%s%s%s\n" \
-    "$C_DIM" \
-    "$B_ML" \
-    "$hline" \
-    "$B_MR" \
-    "$C_RESET"
-
-  local act_color="$C_OK"
-  if [[ -z "$active" ]]; then
-    act_color="$C_DIM"
-  fi
-
-  # 2 + 7 + 1 + 19 + 1 + 6 + 1 + 21 + 2 = 60
-  printf "%s%s%s  %s%-7s%s %s%-19.19s%s %s%-6s%s %-21.21s  %s%s%s\n" \
-    "$C_DIM" "$B_V" "$C_RESET" \
-    "$C_DIM" "ACTIVE" "$C_RESET" \
-    "$act_color" "$active_disp" "$C_RESET" \
-    "$C_DIM" "VAULT" "$C_RESET" \
-    "$auth_str" \
-    "$C_DIM" "$B_V" "$C_RESET"
-
-  # 2 + 7 + 1 + 19 + 1 + 6 + 1 + 21 + 2 = 60
-  printf "%s%s%s  %s%-7s%s %-19.19s %s%-6s%s %s  %s%s%s\n" \
-    "$C_DIM" "$B_V" "$C_RESET" \
-    "$C_DIM" "MEMORY" "$C_RESET" \
-    "$mem_str" \
-    "$C_DIM" "LIMIT" "$C_RESET" \
-    "$bar" \
-    "$C_DIM" "$B_V" "$C_RESET"
-
-  printf "%s%s%s%s%s\n" \
-    "$C_DIM" \
-    "$B_BL" \
-    "$hline" \
-    "$B_BR" \
-    "$C_RESET"
+  printf 'auth.json %s | %s session files' "$auth" "$count"
+  for item in "${CONTEXT[@]}"; do
+    if [[ -L "$dir/$item" ]]; then
+      printf ' | linked %s' "$item"
+    fi
+  done
 }
 
 cmd_status() {
-  local active=""
-  active="$(get_active_profile)"
+  local name dir active
+  draw_header "Persistent profiles"
+  printf 'Vault: %s\n' "$VAULT"
+  if [[ -L "$LINK" ]]; then
+    active="$(get_active_profile)"
+    printf 'Legacy link only: %s -> %s\n' "$LINK" "${active:-unmanaged or broken}"
+  fi
   list_profiles
-
-  draw_header "Status Overview"
-  printf "\n"
-
-  local codex_bin="missing"
-  if command -v codex >/dev/null 2>&1; then
-    codex_bin="$(command -v codex)"
-  fi
-  printf "  %s%-10s%s %s\n" "$C_DIM" "Codex" "$C_RESET" "$codex_bin"
-  printf "  %s%-10s%s %s\n" "$C_DIM" "Vault" "$C_RESET" "$VAULT"
-  printf "  %s%-10s%s %s\n" "$C_DIM" "Shared" "$C_RESET" "$SHARED"
-  printf "\n"
-
   if [[ ${#PROFILES[@]} -eq 0 ]]; then
-    printf "  No profiles found. Run 'cx login <name>' to add one.\n"
-    return 0
+    printf 'No profiles. Use cx register <name> <existing-directory> or cx login <name>.\n'
+    return
   fi
-
-  printf "  %s%-18s %-16s %s%s\n" "$C_DIM" "PROFILE" "AUTH" "SESSIONS" "$C_RESET"
-  local sep=""
-  sep="$(repeat_char "$B_H" 46)"
-  printf "  %s%s%s\n" "$C_DIM" "$sep" "$C_RESET"
-
-  local p=""
-  local pdir=""
-  local marker=""
-  local auth_color=""
-  local auth_text=""
-  local count=0
-  for p in "${PROFILES[@]}"; do
-    marker="  "
-    if [[ -n "$active" ]]; then
-      case "$p" in
-        "$active")
-          marker="$C_ACCENT"
-          marker+="$G_DOT "
-          marker+="$C_RESET"
-          ;;
-      esac
+  for name in "${PROFILES[@]}"; do
+    if dir="$(profile_home "$name")"; then
+      printf '\n%s  CODEX_HOME=%s\n  ' "$name" "$dir"
+      profile_summary "$dir"
+      printf '\n'
     fi
-
-    pdir="$VAULT"
-    pdir+="/$p"
-    if [[ -f "$pdir/auth.json" ]]; then
-      auth_color="$C_OK"
-      auth_text="authenticated"
-    else
-      auth_color="$C_DIM"
-      auth_text="unauthenticated"
-    fi
-
-    count=0
-    if [[ -d "$pdir/sessions" ]]; then
-      count="$(find "$pdir/sessions" -type f 2>/dev/null | wc -l | tr -d ' ')"
-    fi
-
-    printf "%s%-18.18s %s%-16s%s %s\n" \
-      "$marker" \
-      "$p" \
-      "$auth_color" \
-      "$auth_text" \
-      "$C_RESET" \
-      "$count"
   done
+  printf '\nUse cx home <name> for a client path. Profile names do not verify account identity.\n'
 }
 
 # Interactive TUI selector (fits 24x80 terminals)
@@ -1011,7 +780,7 @@ tui_select() {
       "$C_RESET"
 
     local key=""
-    IFS= read -rsn1 key || true
+    IFS= read -rsn1 key || key=q
 
     if [[ "$key" == $'\x1b' ]]; then
       local next=""
@@ -1082,35 +851,16 @@ pick_profile_tui() {
     return 1
   fi
 
-  local active=""
-  active="$(get_active_profile)"
   MENU_LABELS=()
   MENU_DESCS=()
   MENU_GROUPS=()
 
-  local p=""
-  local pdir=""
-  local desc=""
-  local cnt=0
-  local idx=0
+  local p pdir desc idx=0
   for p in "${PROFILES[@]}"; do
-    pdir="$VAULT"
-    pdir+="/$p"
-    if [[ -f "$pdir/auth.json" ]]; then
-      desc="authenticated"
+    if pdir="$(profile_home "$p" 2>/dev/null)"; then
+      desc="$(profile_summary "$pdir")"
     else
-      desc="unauthenticated"
-    fi
-    cnt=0
-    if [[ -d "$pdir/sessions" ]]; then
-      cnt="$(find "$pdir/sessions" -type f 2>/dev/null | wc -l | tr -d ' ')"
-    fi
-    desc+="  |  "
-    desc+="$cnt sessions"
-    if [[ -n "$active" ]]; then
-      case "$p" in
-        "$active") desc+="  [active]" ;;
-      esac
+      desc="unavailable"
     fi
 
     MENU_LABELS+=("$p")
@@ -1137,193 +887,79 @@ cmd_menu() {
     return 0
   fi
 
-  if [[ -d "$LINK" && ! -L "$LINK" ]]; then
-    printf "Existing %s directory detected (not yet managed by cx).\n" "$LINK"
-    printf "Initialize vault and migrate it to profile 'default'? [Y/n] "
-    local init_reply=""
-    IFS= read -r init_reply || true
-    if [[ -z "$init_reply" || "$init_reply" =~ ^[Yy]$ ]]; then
-      run_guarded cmd_init "default"
-      pause_prompt
-    else
-      printf "Run 'cx init <profile>' when ready.\n"
-      return 0
-    fi
-  fi
-
-  run_guarded ensure_shared_files
-
   trap 'printf "\033[?25h"' EXIT
   trap 'printf "\033[?25h\n"; exit 130' INT TERM
 
   while true; do
-    MENU_LABELS=(
-      "Switch active profile"
-      "Run isolated CLI session"
-      "Add or authenticate profile"
-      "Remove profile"
-      "Sync shared memory"
-      "Edit shared memory"
-      "Edit handoff protocol"
-      "Set memory doc limit"
-      "Show detailed status"
-      "Quit"
-    )
-    MENU_DESCS=(
-      "CLI & ACP editors"
-      "Parallel mode"
-      "Device code / browser"
-      "Delete credentials & logs"
-      "MEMORY.md -> AGENTS.md"
-      "Open MEMORY.md"
-      "Open PROTOCOL.md"
-      "Configure config.toml"
-      "Profiles, paths, binary"
-      "Exit cx"
-    )
-    MENU_GROUPS=(
-      "PROFILES"
-      ""
-      ""
-      ""
-      "MEMORY & CONFIG"
-      ""
-      ""
-      ""
-      "SYSTEM"
-      ""
-    )
-
-    tui_select "Codex Multi-Account Manager"
+    MENU_LABELS=("Show client home" "Run Codex CLI" "Preview migration" "Show detailed status" "Quit")
+    MENU_DESCS=("CODEX_HOME" "One profile" "Old shared links" "Profiles and paths" "Exit cx")
+    MENU_GROUPS=("PROFILES" "" "" "" "")
+    tui_select "Persistent profiles"
 
     printf "\033[2J\033[H"
 
     case "$TUI_CHOICE" in
-      0)
-        if pick_profile_tui "Switch Active Profile"; then
+      0|1|2)
+        local action="$TUI_CHOICE"
+        if pick_profile_tui "${MENU_LABELS[TUI_CHOICE]}"; then
           printf "\033[2J\033[H"
-          run_guarded cmd_use "$PICKED_PROFILE"
+          case "$action" in
+            0) run_guarded cmd_client home "$PICKED_PROFILE" ;;
+            1) run_guarded cmd_client run "$PICKED_PROFILE" ;;
+            2) run_guarded cmd_migrate "$PICKED_PROFILE" ;;
+          esac
           pause_prompt
         fi
         ;;
-      1)
-        if pick_profile_tui "Launch Isolated CLI Session"; then
-          printf "\033[2J\033[H"
-          trap ':' INT
-          run_guarded cmd_run "$PICKED_PROFILE"
-          trap 'printf "\033[?25h\n"; exit 130' INT TERM
-          pause_prompt
-        fi
-        ;;
-      2)
-        draw_header "Add / Authenticate Profile"
-        printf "\n  Profile name (e.g. work, personal, backup): "
-        local new_name=""
-        IFS= read -r new_name || true
-        if [[ -z "$new_name" ]]; then
-          continue
-        fi
-        if ! validate_name "$new_name"; then
-          printf "\n  %sInvalid name.%s Allowed: a-z, A-Z, 0-9, ., _, - (no leading dot)\n" \
-            "$C_ERR" \
-            "$C_RESET"
-          pause_prompt
-          continue
-        fi
-        printf "  Auth method: [1] Device code (default)  [2] Browser: "
-        local auth_choice=""
-        IFS= read -r auth_choice || true
-        printf "\n"
-        trap ':' INT
-        if [[ "$auth_choice" == "2" ]]; then
-          run_guarded cmd_login "$new_name" --browser
-        else
-          run_guarded cmd_login "$new_name" --device-auth
-        fi
-        trap 'printf "\033[?25h\n"; exit 130' INT TERM
-        pause_prompt
-        ;;
-      3)
-        if pick_profile_tui "Remove Profile"; then
-          printf "\033[2J\033[H\n"
-          run_guarded cmd_rm "$PICKED_PROFILE"
-          pause_prompt
-        fi
-        ;;
-      4)
-        run_guarded cmd_sync
-        pause_prompt
-        ;;
-      5)
-        trap ':' INT
-        run_guarded cmd_mem
-        trap 'printf "\033[?25h\n"; exit 130' INT TERM
-        pause_prompt
-        ;;
-      6)
-        trap ':' INT
-        run_guarded cmd_proto
-        trap 'printf "\033[?25h\n"; exit 130' INT TERM
-        pause_prompt
-        ;;
-      7)
-        draw_header "Memory Doc Limit"
-        printf "\n  "
-        run_guarded cmd_limit
-        printf "  New limit in bytes (e.g. 65536, 131072; empty to cancel): "
-        local new_lim=""
-        IFS= read -r new_lim || true
-        if [[ -n "$new_lim" ]]; then
-          printf "\n  "
-          run_guarded cmd_limit "$new_lim"
-          pause_prompt
-        fi
-        ;;
-      8)
-        run_guarded cmd_status
-        pause_prompt
-        ;;
-      9|-1)
-        printf "\n"
-        exit 0
-        ;;
+      3) run_guarded cmd_status; pause_prompt ;;
+      4|-1) printf "\n"; exit 0 ;;
     esac
   done
 }
 
 cmd_help() {
   cat <<EOF
-cx v$VERSION — multi-account manager and shared memory bridge for OpenAI Codex CLI & ACP
+cx v$VERSION — persistent Codex homes for independent clients
 
-Usage:
-  cx                              Open interactive TUI menu (or status if non-TTY)
-  cx init [profile]               Initialize vault and migrate existing ~/.codex
-  cx login <profile> [options]    Authenticate a profile (--device-auth [default] | --browser)
-  cx use <profile>                Switch active ~/.codex symlink, sync memory, restart codex-acp
-  cx run <profile> [args...]      Run Codex CLI under an isolated profile without changing ~/.codex
-  cx sync                         Embed MEMORY.md into shared AGENTS.md across all profiles
-  cx mem                          Edit shared MEMORY.md in VISUAL/EDITOR and auto-sync
-  cx proto                        Edit shared PROTOCOL.md in VISUAL/EDITOR and auto-sync
-  cx limit [bytes]                Show or set project_doc_max_bytes in shared config.toml
-  cx last [profile]               Print path to the most recent session log
-  cx status                       Show active profile, memory usage, auth state, and sessions
-  cx rm <profile>                 Remove a non-active profile from the vault
-  cx help                         Show this help message
+  cx                              Interactive menu (status outside a terminal)
+  cx status                       List profiles, paths and local session counts
+  cx menu                         Interactive menu
+  cx register <name> <directory>  Name an existing home in place
+  cx home <name>                  Print an absolute CODEX_HOME for one client
+  cx run <name> [args...]         Start Codex CLI in this home
+  cx exec <name> -- <cmd> [args]  Start a compatible client in this home
+  cx last <name>                  Print the latest local session path
+  cx migrate [name|--all]         Preview detaching old shared links (also --dry-run)
+  cx migrate <name|--all> --apply     Park those links beside their original paths
+  cx migrate <name|--all> --rollback  Restore parked links without overwrites
+  cx init [name]                  Prepare a private vault home (default: default)
+  cx login <name> [--browser|--device-auth]  Explicit Codex login (device by default)
+  cx rm <name>                    Confirm and archive a profile or registration
 
-Environment:
-  CX_VAULT                        Vault directory (default: ~/.codex-vault)
-  CX_SHARED                       Shared memory directory (default: ~/.codex-shared)
-  CX_LINK                         Active Codex home symlink (default: ~/.codex)
-  NO_COLOR                        Disable ANSI color output
+Optional shared context
+  Add --shared before the name in home/run/exec/login to accept existing context links.
+  cx sync                         Rebuild shared AGENTS.md only
+  cx mem | cx proto               Edit shared memory or protocol, then sync
+  cx limit [bytes]                Read/set shared project_doc_max_bytes
+
+Legacy
+  cx use <name>                   Switch only the managed default link, no restarts
+  cx last                         Fall back to the legacy link
+
+Paths: CX_VAULT (~/.codex-vault), CX_SHARED (~/.codex-shared), CX_LINK (~/.codex)
+Other: VISUAL, EDITOR, NO_COLOR
 EOF
 }
 
 case "${1:-}" in
   "")             cmd_menu ;;
+  menu)           shift; [[ $# -eq 0 ]] || die "usage: cx menu"; cmd_menu ;;
+  register)       shift; [[ $# -eq 2 ]] || die "usage: cx register <name> <directory>"; cmd_register "$@" ;;
+  migrate)        shift; cmd_migrate "$@" ;;
+  home|run|exec)  cmd_client "$@" ;;
   init)           shift; [[ $# -le 1 ]] || die "usage: cx init [profile]"; cmd_init "${1:-default}" ;;
   login|add)      shift; cmd_login "$@" ;;
   use|switch)     shift; [[ $# -eq 1 ]] || die "usage: cx use <profile>"; cmd_use "$1" ;;
-  run)            shift; cmd_run "$@" ;;
   sync)           shift; [[ $# -eq 0 ]] || die "usage: cx sync"; cmd_sync ;;
   mem|memory)     shift; [[ $# -eq 0 ]] || die "usage: cx mem"; cmd_mem ;;
   proto|protocol) shift; [[ $# -eq 0 ]] || die "usage: cx proto"; cmd_proto ;;
