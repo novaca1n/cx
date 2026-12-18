@@ -1,15 +1,30 @@
 # cx
 
-Give each Codex client a permanent `CODEX_HOME`. A profile name resolves to one directory. Clients that honor this setting can run side by side without switching a global account.
+Give each Codex client its own permanent `CODEX_HOME`. Run two clients side by side, each using its existing profile and local history. No global switch is required.
 
-**Already using cx?** Start with `cx status`. Keep the home that contains your sessions. You do not need to initialize, log in, or move anything.
+**This guide covers cx 2.0.0.** Check `cx --version` before following it. If you have 1.x, [try the new script](#installation) before changing any settings. The 1.x release lacks `home`, `register` and `migrate`.
+
+[Quick start](#quick-start) · [Zed example](#chatgpt-desktop-and-an-existing-codex-agent-in-zed) · [Migration and rollback](#upgrading-from-1x) · [Verification](#verification)
+
+## Quick start
+
+If you already have profiles in `~/.codex-vault`, use their existing names. For a home elsewhere, [register its directory in place](#any-compatible-client).
+
+```bash
+cx status         # find your existing profile
+cx migrate work   # preview old shared links without changing anything
+cx home work      # print the absolute path for this client
+```
+
+Replace `work` with the profile that holds your sessions. If `home` reports linked context, [review those links](#upgrading-from-1x) first. Set the printed path as `CODEX_HOME` in just that client. Repeat with a different directory for each additional client that supports it.
+
+**Check the account in each client.** A profile name identifies a directory. Only the client can confirm who is signed in. Two clients using the same directory still share local state.
 
 ## ChatGPT Desktop and an existing Codex agent in Zed
 
-1. Leave Desktop signed in with its own settings. Check the account in Desktop. `cx` does not configure or inspect Desktop.
-2. Run `cx status`. Find the profile previously used by the installed Codex agent. Check its path and, if useful, `cx last work` for the newest local session filename. Substitute your profile name for `work`. If Zed already specifies a home, compare it with that path. If it used the default, check where `~/.codex` pointed **when the threads were created**. A current legacy link alone cannot identify the account.
-3. Run `cx migrate work` for a read-only preview. If it reports old shared links, review [the migration notes](#upgrading-from-1x), stop clients using that directory, then run `cx migrate work --apply` if you want to detach those links. Skip this step for a private home.
-4. Run `cx home work`. In Zed user settings, find **the existing entry** under `agent_servers` (for example `codex-acp`). Merge just the following key into that entry's `env` object, creating the object if missing. Replace the placeholder with the printed absolute path, JSON-escaped as needed. Keep the existing ID, type, command, arguments, other variables and settings.
+1. **Leave Desktop as it is.** It keeps its own sign-in and settings. `cx` does not inspect or configure it.
+2. **Locate the original Zed home.** Follow the quick start above. Compare the path with Zed’s current settings. If Zed used the default, check where `~/.codex` pointed when the threads were created. `cx last work` can help identify the latest local session file.
+3. **Keep the same agent.** In Zed user settings, find the existing entry under `agent_servers` (for example `codex-acp`). Save its previous setting. Add just this key to its `env` object, creating the object if needed. Use the absolute path from `cx home work`, escaped for JSON.
 
    ```json
    {
@@ -17,21 +32,29 @@ Give each Codex client a permanent `CODEX_HOME`. A profile name resolves to one 
    }
    ```
 
-5. Restart the affected agent or quit and reopen Zed. Check the account in Codex (for example with `/status` if supported) and open a known thread from the same project before sending a message. If the account or history looks wrong, stop and restore the previous `CODEX_HOME` setting. Check the old home, account, agent ID and project before continuing.
+4. **Restart the agent or reopen Zed.** Verify the account with `/status` if supported. Open a familiar thread in the same project before sending a message. If anything looks wrong, stop and restore the previous setting. If you detached links, see [rollback](#rollback).
 
-No new agent, thread import, logout or global shell export is required. Keep a copy of the previous setting for rollback. If two clients actually use the **same directory**, they still share state. Pointing a client at an empty home will not recover threads. If the original home is a real `~/.codex` directory, registering it in place does not isolate it from other default clients.
+Keep the agent ID, type, command, arguments and other environment variables. No new agent, thread import, logout or global export is required. An empty home cannot recover threads. If the original home is a real `~/.codex` directory, registering it still leaves it shared with clients using that default.
 
-See [Zed external agents](https://zed.dev/docs/ai/external-agents) and the [Zed settings schema](https://github.com/zed-industries/zed/blob/main/crates/settings_content/src/agent.rs). The example assumes a version that passes per-agent environment variables to the local ACP process.
+See [Zed external agents](https://zed.dev/docs/ai/external-agents) and the [Zed settings schema](https://github.com/zed-industries/zed/blob/main/crates/settings_content/src/agent.rs). This example assumes Zed passes the agent’s environment to the local ACP process.
 
 ## Installation
 
-Bash 3.2+ and standard Unix utilities on Linux, macOS or Windows via WSL/WSL2. Use a filesystem that supports Unix symlinks. In WSL use paths and clients in the same environment. Only `cx run` and `cx login` need a `codex` executable in `PATH`.
+Use Bash 3.2+ and standard Unix utilities on Linux, macOS or Windows via WSL/WSL2. The filesystem must support Unix symlinks. In WSL use paths and clients in the same environment. Only `cx run` and `cx login` need a `codex` executable in `PATH`.
 
-From a checkout of this version, run `./cx help`, or install the single script into a directory on your `PATH`:
+To try this version alongside an older installation, open the branch containing this guide on GitHub and choose **Code → Download ZIP**. Extract it and run these commands from the extracted directory or a checkout of the same version.
+
+```bash
+bash ./cx --version   # expect cx 2.0.0
+bash ./cx status
+```
+
+You can use `bash ./cx` in place of `cx` throughout this guide. To install the script permanently, choose a directory on your `PATH`. The following command replaces any existing `cx` at that destination.
 
 ```bash
 mkdir -p "$HOME/.local/bin"
 install -m 755 cx "$HOME/.local/bin/cx"
+cx --version
 ```
 
 ## Any compatible client
@@ -60,15 +83,33 @@ The old version could link every profile to the same instructions, memory, confi
 ```bash
 cx migrate                       # preview all profiles, including registrations
 cx migrate work --dry-run        # preview one profile
-cx migrate work --apply          # only after checking the preview
-cx migrate work --rollback       # if you want the old links back
 ```
 
 - Replace `work` with `--all` for an explicit bulk operation. Apply and rollback require a selection. The preview lists paths without reading file contents.
 - Only direct symlinks to the matching item in `$CX_SHARED` are parked. For example, `work/config.toml` becomes `work/.cx-v1-config.toml`. Relative targets keep their original spelling. The same rule covers `AGENTS.md`, `AGENTS.override.md`, `MEMORY.md`, `PROTOCOL.md`, `skills`, `prompts`, `rules` and `memories`. Local files, unrelated links, shared sources, `~/.codex` itself, credentials, databases and thread files stay in place.
 - **Detaching a shared config means its settings stop applying.** No content is copied into the private home. Review provider, login storage, sandbox, approval and other settings before starting the client. If the old settings are necessary, keep the links explicitly or prepare a private config first. A default client following a legacy link to this profile also sees the change.
-- Repeating either action is safe. The entire selection is checked for collisions first. Each rename is independent. After an interruption inspect the preview, then retry or roll back. Rollback refuses to replace new files or links, including a config created by the client. Preserve any conflicting items separately before retrying. Restore client environment settings separately.
 - Foreign links are reported and skipped. By default `home`, `run`, `exec` and `login` reject linked context. Review those links manually. Linked credentials and session stores are rejected even with `--shared`.
+
+### Apply
+
+After reviewing the preview, close clients using the selected home. Run this only if you want to detach the listed shared links.
+
+```bash
+cx migrate work --apply
+cx home work
+```
+
+### Rollback
+
+Close those clients again. To restore the original links, run the following command using the same profile and shared directory.
+
+```bash
+cx migrate work --rollback
+```
+
+Restore the previous client environment setting separately. If a client has created a file such as `config.toml` in the meantime, rollback stops before replacing it. Preserve any conflicting items separately before retrying.
+
+Apply and rollback check the entire selection for collisions before changing it. Each rename is independent. After an interruption inspect the preview, then retry or roll back. Repeating either action is safe.
 
 ### Optional shared context
 
@@ -82,6 +123,11 @@ To deliberately retain existing links, use `cx home --shared work` or `cx run --
 | --- | --- |
 | `cx`, `cx menu` | Interactive chooser on a terminal, otherwise status. No initialization on entry. |
 | `cx status` / `cx ls` | List homes, local metadata, linked context and any legacy link. |
+| `cx register NAME DIRECTORY` | Give an existing directory a name without moving its contents. |
+| `cx home NAME` | Print the absolute path for one client. |
+| `cx run NAME [ARGS...]` | Run the Codex CLI in the selected home. |
+| `cx exec NAME -- COMMAND [ARGS...]` | Run any compatible client in the selected home. |
+| `cx migrate [NAME]` | Preview shared links. See [apply](#apply) and [rollback](#rollback) for explicit changes. |
 | `cx init [name]` | Prepare a private vault directory (default `default`). In 2.x this leaves the existing default home in place. |
 | `cx login NAME [--browser\|--device-auth]` | Explicitly authenticate a profile. Device login is the default. Failed login leaves files intact. |
 | `cx last NAME` | Print the newest local session path. Omitting the name uses the legacy link. |
